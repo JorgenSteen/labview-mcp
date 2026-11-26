@@ -1066,6 +1066,14 @@ spurious differences on every shift register.
   `selector="True"` and `selector="False"`** - capital first letter, as the shipped skeletons and
   `scripts/lvai_add_class_method.xml` write them. A lookup for `Case Structure` did not return this
   until 2026-10-02, and the third Web Browser acceptance build had to grep the skeletons for it.
+- **Several values in one frame are joined by `\2C ` (escaped comma, then a space); a range is
+  `a..b`, open ends `0..` and `..-1`.** As NI's export writes them, counted 2026-11-26 over the
+  5778 selectors of the export cache: `selector="0\2C Default"` (93 frames),
+  `selector="&quot;No Trigger&quot;\2C Default"` (33), `selector="13..15"`, `selector="0.."` (13),
+  `selector="..-1"`, `selector="Error 62\2C 64\2C 66"`; NI's whole-error frame is `Error ..`.
+  No enum frame with several labels is in the cache, so that case is NOT measured. The pylabview
+  composer splits on the comma after unescaping, so it reads this spelling (and a raw comma). Two
+  CLD bench builders grepped the plugin for it on 2026-11-26.
 - `selectout` optionally exposes the selector value inside the frame; `""` when unused. The net is
   named after the frame's **own** `uid` — `selectout="400.value"` on `uid="400"`, and a node inside
   reads `400.value`. That is how the offending value reaches an error message in a `Default` frame.
