@@ -114,8 +114,11 @@ could not drive the delivered VI's own buttons.
 
 1. While the server HOLDS the target (so a helper's Close Reference cannot unload it), the composed
    helper `scripts/lvai_latch_switch.xml` gives every top-level Boolean whose Mechanical Action is
-   a latch (4 Latch When Pressed, 5 When Released, 6 Until Released) the matching switch action
-   (0, 1, 2). The answer lists them as `latchedSwitched` (`latchErrorCode` is the helper's error).
+   a latch (3 Latch When Pressed, 4 When Released, 5 Until Released) the matching switch action
+   (0, 1, 2). Until 2026-11-26 the helper took 4, 5, 6: a Latch When PRESSED button (a CLD
+   template's `stop`, objFlags 0x20000) was never switched and its press answered Error 1193,
+   and a Latch When Released one became Switch When Pressed. The numbering is the one measured
+   on a DQMH OK button (Mechanical Action 4 = Latch When Released, docs/dqmh-scripting.md). The answer lists them as `latchedSwitched` (`latchErrorCode` is the helper's error).
 2. A `press` on a switched boolean writes TRUE with Value (Signaling) - the event fires - waits
    `signalGapMs`, then writes FALSE with SetControlValue, which fires nothing: a latch's reset as
    the diagram would have done it on read (`releasedAsLatch`). A POLLING loop faster than the gap
