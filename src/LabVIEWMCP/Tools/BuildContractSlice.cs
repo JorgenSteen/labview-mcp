@@ -33,6 +33,15 @@ internal static class BuildContractSlice
 
         var entries = new JsonArray();
         var typeNames = new SortedSet<string>(StringComparer.Ordinal);
+        void CollectTypes(JsonObject entry)
+        {
+            foreach (var side in new[] { "inputs", "outputs" })
+                if (entry[side] is JsonArray terminals)
+                    foreach (var terminal in terminals)
+                        if (terminal?["type"] is JsonValue t && t.TryGetValue<string>(out var type)
+                            && type.StartsWith('@'))
+                            typeNames.Add(type[1..]);
+        }
         foreach (var vi in mine)
         {
             var entry = rawVis is not null && vi.Index < rawVis.Count && rawVis[vi.Index] is JsonObject raw
@@ -40,29 +49,36 @@ internal static class BuildContractSlice
                 : new JsonObject { ["path"] = vi.Path };
             entry["callAs"] = vi.QualifiedName;
             entry["fullPath"] = vi.FullPath;
-            foreach (var side in new[] { "inputs", "outputs" })
-                if (entry[side] is JsonArray terminals)
-                    foreach (var terminal in terminals)
-                        if (terminal?["type"] is JsonValue t && t.TryGetValue<string>(out var type)
-                            && type.StartsWith('@'))
-                            typeNames.Add(type[1..]);
+            CollectTypes(entry);
             entries.Add(entry);
         }
 
-        var types = new JsonObject();
-        foreach (var name in typeNames)
-            if (rawTypes?[name] is { } literal) types[name] = literal.DeepClone();
-
+        // A callee's PANE beside its Call: the skeleton names the terminals, but the caller also
+        // needs their types (a constant to feed, an indicator or shift register to take the
+        // output) and which inputs are required. Until 2026-11-26 the slice had names only, and in
+        // a CLD bench build the state-machine builder grepped build-contract.json three times for
+        // its callees' types - the very read the slice exists to replace. Named types the callees
+        // use go into `types` too.
         var byQualified = doc.Vis.GroupBy(v => v.QualifiedName, StringComparer.OrdinalIgnoreCase)
                                  .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
         var skeletons = new JsonObject();
+        var calleePanes = new JsonObject();
         foreach (var call in mine.SelectMany(v => v.Calls).Distinct(StringComparer.OrdinalIgnoreCase))
         {
             var hit = BuildContract.Resolve(doc, byQualified, call);
             skeletons[call] = hit is { Count: 1 }
                 ? ViTerminals.CallSkeleton(BuildContractTools.ToResult(hit[0]))
                 : hit is null ? "not a VI of this contract" : "ambiguous - name it by its qualified name";
+            if (hit is { Count: 1 })
+                calleePanes[call] = Pane(hit[0], rawVis is not null && hit[0].Index < rawVis.Count
+                                                     ? rawVis[hit[0].Index] as JsonObject : null);
         }
+        foreach (var pane in calleePanes)
+            if (pane.Value is JsonObject o) CollectTypes(o);
+
+        var types = new JsonObject();
+        foreach (var name in typeNames)
+            if (rawTypes?[name] is { } literal) types[name] = literal.DeepClone();
 
         var myWaves = new JsonArray();
         for (var i = 0; i < waves.Count; i++)
@@ -87,7 +103,36 @@ internal static class BuildContractSlice
             ["vis"] = entries,
             ["types"] = types,
             ["callSkeletons"] = skeletons,
+            ["calleePanes"] = calleePanes,
             ["waves"] = myWaves,
         }, names);
+    }
+
+    /// <summary>
+    /// A callee's pane terminals - name, type, conIdx, connection - without the descriptions and
+    /// purpose, which are the callee builder's business. Taken from the RAW entry when there is one,
+    /// so a named type stays `@Name` and resolves through the slice's `types` as the builder's own
+    /// entries do; the parsed terminals (types expanded) only stand in when the raw one is missing.
+    /// </summary>
+    private static JsonObject Pane(BuildContract.Vi vi, JsonObject? raw)
+    {
+        static JsonObject Keep(string name, string type, int? conIdx, string? connection)
+        {
+            var o = new JsonObject { ["name"] = name, ["type"] = type };
+            if (conIdx is { } idx) o["conIdx"] = idx;
+            if (connection is { } c) o["connection"] = c;
+            return o;
+        }
+        JsonArray Side(string side, IEnumerable<BuildContract.Terminal> parsed)
+        {
+            if (raw?[side] is JsonArray terminals)
+                return new([.. terminals.Select(t => (JsonNode)Keep(
+                    (string?)t?["name"] ?? "",
+                    (string?)t?["type"] ?? "",
+                    t?["conIdx"] is JsonValue i && i.TryGetValue<int>(out var n) ? n : null,
+                    (string?)t?["connection"]))]);
+            return new([.. parsed.Select(t => (JsonNode)Keep(t.Name, t.Type, t.ConIdx, t.Connection))]);
+        }
+        return new JsonObject { ["inputs"] = Side("inputs", vi.Inputs), ["outputs"] = Side("outputs", vi.Outputs) };
     }
 }

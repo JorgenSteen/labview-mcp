@@ -107,6 +107,13 @@ the names that exist. Measured over 94 agent runs: the contract file was read wh
 25 k characters on average, and every builder carried the other builders' VIs for the rest of its
 run. A builder asks for its slice and does not read the file.
 
+Since 2026-11-26 the slice also carries `calleePanes`: per callee its pane terminals with `type`,
+`conIdx` and `connection` (no descriptions), and `types` includes the named types the callees use.
+Until then the slice said "only the named types they use" of the builder's OWN VIs and gave a
+callee as a Call skeleton of names: in a CLD bench build the state-machine builder grepped
+`build-contract.json` three times for its callees' types. What it gives up: a builder with many
+callees gets a longer slice.
+
 ## 4. What `mode=verify` checks (after a wave)
 
 Each named VI that exists is exported (on the chosen backend, through the export cache) and its
