@@ -96,7 +96,10 @@ internal static class ComValues
             return GridFromText(text, grid.Rank, grid.Element, out problem);
 
         if (Braces(type) is { Head: "array" } array)
-            return ArrayFromText(text, array.Body.Trim(), out problem);
+            // the ELEMENT's label (`array{cluster{...}.Zone Selector}`, `array{double.Numeric}`)
+            // is not part of its type: until 2026-11-26 it reached the element conversion and
+            // every element was refused (a CLD bench build's Zone Setup Array)
+            return ArrayFromText(text, FieldType(array.Body.Trim()), out problem);
 
         if (Braces(type) is { Head: "cluster" } cluster)
             return ClusterFromText(text, cluster.Body, out problem);
