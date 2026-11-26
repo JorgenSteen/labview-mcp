@@ -3,6 +3,7 @@
   <Control _name="socket names" conIdx="1" connection="recommended" description="VI Names of the nodes to replace\2C pipe separated. Empty to swap no nodes." outputs="value:11.value" type="string" uid="11" uid_parent="root" value=""/>
   <Control _name="target paths" conIdx="2" connection="recommended" description="Absolute paths the nodes should call instead\2C pipe separated\2C same order as socket names." outputs="value:12.value" type="string" uid="12" uid_parent="root" value=""/>
   <Control _name="constant labels" conIdx="3" connection="recommended" description="Block diagram labels of the constants to replace\2C pipe separated. Empty to swap no constants." outputs="value:13.value" type="string" uid="13" uid_parent="root" value=""/>
+  <Control _name="constant all" description="Per constant label\2C same order\2C pipe separated: 1 replaces EVERY constant carrying that label. Missing or anything else: only a label with exactly one match is replaced." outputs="value:15.value" type="string" uid="15" uid_parent="root" value=""/>
   <Control _name="constant paths" conIdx="4" connection="recommended" description="Absolute .lvclass paths the constants should become\2C pipe separated\2C same order as constant labels." outputs="value:14.value" type="string" uid="14" uid_parent="root" value=""/>
 
   <Node _name="String To Path" inputs="string:10.value" outputs="path:20.path" uid="20" uid_parent="root"/>
@@ -23,6 +24,7 @@
   <Node _name="Spreadsheet String To Array" inputs="format string:30.value,spreadsheet string:12.value,array type (2D Dbl):31.value,delimiter (Tab):32.value" outputs="array:34.array" uid="34" uid_parent="root"/>
   <Node _name="Spreadsheet String To Array" inputs="format string:30.value,spreadsheet string:13.value,array type (2D Dbl):31.value,delimiter (Tab):32.value" outputs="array:35.array" uid="35" uid_parent="root"/>
   <Node _name="Spreadsheet String To Array" inputs="format string:30.value,spreadsheet string:14.value,array type (2D Dbl):31.value,delimiter (Tab):32.value" outputs="array:36.array" uid="36" uid_parent="root"/>
+  <Node _name="Spreadsheet String To Array" inputs="format string:30.value,spreadsheet string:15.value,array type (2D Dbl):31.value,delimiter (Tab):32.value" outputs="array:37.array" uid="37" uid_parent="root"/>
 
   <Structure _name="For Loop" count="" maxin="" maxout="" uid="100" uid_parent="root">
     <Tunnel _id="In1" inputs="value:29.subvis" mode="index" outputs="value:101.value" uid="101" uid_parent="100"/>
@@ -60,11 +62,12 @@
     <Node _name="Invoke Node" target="Replace" type="{LV.SubVI}" inputs="reference:317.node,error in (no error):317.error out,Style:,Path:314.path,PaletteString:" outputs="reference out:,error out:320.error out,Replace:" uid="320" uid_parent="300"/>
   </Structure>
 
-  <Structure _name="For Loop" count="" maxin="" maxout="" uid="400" uid_parent="root">
+  <Structure _name="For Loop" count="400.value" maxin="" maxout="" label="One iteration per requested constant label" uid="400" uid_parent="root">
     <Tunnel _id="In1" inputs="value:35.array" mode="index" outputs="value:401.value" uid="401" uid_parent="400"/>
     <Tunnel _id="In2" inputs="value:36.array" mode="index" outputs="value:402.value" uid="402" uid_parent="400"/>
     <Tunnel _id="In3" inputs="value:220.labels" outputs="value:403.value" uid="403" uid_parent="400"/>
     <Tunnel _id="In4" inputs="value:221.krefs" outputs="value:404.value" uid="404" uid_parent="400"/>
+    <Tunnel _id="In5" inputs="value:37.array" outputs="value:405.value" uid="405" uid_parent="400"/>
     <ShiftReg uid="406" uid_parent="400">
       <Left inputs="value:330.error out" outputs="value:407.err" uid="408" uid_parent="406"/>
       <Right inputs="value:4480.err" outputs="value:430.error out" uid="409" uid_parent="406"/>
@@ -79,19 +82,31 @@
     <Node _name="Array Size" inputs="array:4415.matches" outputs="size(s):4420.n" uid="4420" uid_parent="400"/>
     <Constant _name="exactly one" outputs="value:4421.value" type="int32" uid="4421" uid_parent="400" value="1"/>
     <Node _name="Equal?" inputs="x:4420.n,y:4421.value" outputs="x = y?:4422.one" uid="4422" uid_parent="400"/>
-    <Structure _name="Case Structure" selectin="4422.one" uid="4430" uid_parent="400">
+    <Node _name="Index Array" inputs="array:405.value,index:400.value" outputs="element:4460.flag" uid="4460" uid_parent="400"/>
+    <Constant _name="every match" outputs="value:4461.value" type="string" uid="4461" uid_parent="400" value="1"/>
+    <Node _name="Equal?" inputs="x:4460.flag,y:4461.value" outputs="x = y?:4462.all" uid="4462" uid_parent="400"/>
+    <Node _name="Greater Or Equal?" inputs="x:4420.n,y:4421.value" outputs="x &gt;= y?:4463.some" uid="4463" uid_parent="400"/>
+    <Node _name="And" inputs="x:4462.all,y:4463.some" outputs="x .and. y?:4464.many" uid="4464" uid_parent="400"/>
+    <Node _name="Or" inputs="x:4422.one,y:4464.many" outputs="x .or. y?:4465.go" uid="4465" uid_parent="400"/>
+    <Structure _name="Case Structure" selectin="4465.go" uid="4430" uid_parent="400">
       <Tunnel _id="In1" inputs="value:4415.matches" uid="4431" uid_parent="4430"/>
       <Tunnel _id="In2" inputs="value:402.value" uid="4432" uid_parent="4430"/>
       <Tunnel _id="In3" inputs="value:407.err" uid="4433" uid_parent="4430"/>
-      <CaseFrame selector="True" selectout="" uid="4440" uid_parent="4430">
+      <CaseFrame selector="True" selectout="" label="Replace each match (one, or every one when asked)" uid="4440" uid_parent="4430">
         <Tunnel _id="In1" outputs="value:4441.matches" uid="4441" uid_parent="4440"/>
         <Tunnel _id="In2" outputs="value:4442.cls" uid="4442" uid_parent="4440"/>
         <Tunnel _id="In3" outputs="value:4443.err" uid="4443" uid_parent="4440"/>
-        <Constant _name="first match" outputs="value:4444.value" type="int32" uid="4444" uid_parent="4440" value="0"/>
-        <Node _name="Index Array" inputs="array:4441.matches,index:4444.value" outputs="element:4445.k" uid="4445" uid_parent="4440"/>
         <Node _name="String To Path" inputs="string:4442.cls" outputs="path:4446.path" uid="4446" uid_parent="4440"/>
-        <Node _name="Invoke Node" target="Replace" type="{LV.Constant}" inputs="reference:4445.k,error in (no error):4443.err,Style:,Path:4446.path,PaletteString:" outputs="reference out:,error out:4447.error out,Replace:" uid="4447" uid_parent="4440"/>
-        <Tunnel _id="Out1" inputs="value:4447.error out" uid="4448" uid_parent="4440"/>
+        <Structure _name="For Loop" count="" maxin="" maxout="" label="One Replace per matching constant" uid="4470" uid_parent="4440">
+          <Tunnel _id="In1" inputs="value:4441.matches" mode="index" outputs="value:4471.k" uid="4471" uid_parent="4470"/>
+          <Tunnel _id="In2" inputs="value:4446.path" outputs="value:4472.path" uid="4472" uid_parent="4470"/>
+          <ShiftReg uid="4473" uid_parent="4470">
+            <Left inputs="value:4443.err" outputs="value:4474.err" uid="4474" uid_parent="4473"/>
+            <Right inputs="value:4447.error out" outputs="value:4475.err" uid="4475" uid_parent="4473"/>
+          </ShiftReg>
+          <Node _name="Invoke Node" target="Replace" type="{LV.Constant}" inputs="reference:4471.k,error in (no error):4474.err,Style:,Path:4472.path,PaletteString:" outputs="reference out:,error out:4447.error out,Replace:" uid="4447" uid_parent="4470"/>
+        </Structure>
+        <Tunnel _id="Out1" inputs="value:4475.err" uid="4448" uid_parent="4440"/>
       </CaseFrame>
       <CaseFrame selector="False" selectout="" uid="4450" uid_parent="4430">
         <Tunnel _id="In1" outputs="value:" uid="4451" uid_parent="4450"/>

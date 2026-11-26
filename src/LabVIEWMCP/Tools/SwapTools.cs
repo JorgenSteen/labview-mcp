@@ -57,7 +57,8 @@ internal sealed class SwapTools(LvaiConnection connection)
         node already pointed at a class member carries its QUALIFIED name
         (`Pump.lvclass:Read.vi`); the bare name matches nothing. A constant label carried by more
         than one constant is not replaced (`constantsAmbiguous`, `ok: false`,
-        `errorKind: constantLabelAmbiguous`) while the rest are; an absent label is
+        `errorKind: constantLabelAmbiguous`) while the rest are - unless the entry says
+        `"all":true`, which replaces EVERY constant with that label; an absent label is
         `constantsNotOnDiagram`; `constantsSeen` 0 means the traversal matched nothing.
         FIELDS: `nodesSwapped` is the outcome (`nodesAsked` the request; an errored helper landed
         nothing). One socket on N nodes costs N calls: each call swaps one, `ok: false` until the
@@ -72,7 +73,7 @@ internal sealed class SwapTools(LvaiConnection connection)
         string? viPath = null,
         [Description(@"JSON array of {socket, target} node swaps. Omit to swap no nodes.")]
         string? swapsJson = null,
-        [Description(@"JSON array of {label, class} constant swaps. Omit to swap no constants.")]
+        [Description(@"JSON array of {label, class} constant swaps, optional ""all"":true to replace every constant carrying the label. Omit to swap no constants.")]
         string? constantsJson = null,
         [Description("""
             Re-export the VI before and after and report `callTargets`, `socketsLeft` (the verdict)
@@ -460,6 +461,9 @@ internal sealed class SwapTools(LvaiConnection connection)
             {
                 inputs["constant labels"] = string.Join("|", constants.Select(c => c.Label));
                 inputs["constant paths"] = string.Join("|", constants.Select(c => c.ClassPath));
+                // only when asked: a cached helper composed before 2026-11-26 has no such control
+                if (constants.Any(c => c.All))
+                    inputs["constant all"] = string.Join("|", constants.Select(c => c.All ? "1" : "0"));
             }
 
             // THE WIRING BEFORE THE SWAP, so afterwards we can tell a net that MOVED from a net
@@ -791,11 +795,14 @@ internal sealed class SwapTools(LvaiConnection connection)
                 return new(swapped ? constants.Count : 0, [], [], [], seen);
 
             var perLabel = constants.Select((c, i) => (c.Label, matches[i])).ToList();
-            var ambiguous = perLabel.Where(p => p.Item2 > 1).ToList();
+            // a label asked for with `all` is not ambiguous however many constants carry it
+            var ambiguous = perLabel.Where((p, i) => p.Item2 > 1 && !constants[i].All).ToList();
             var missing = perLabel.Where(p => p.Item2 == 0).Select(p => p.Label).ToList();
             // AN ERRORED HELPER SAVED NOTHING, whatever it counted - the error on the wire stops
-            // Save.Instrument, exactly as for the nodes.
-            var landed = swapped ? perLabel.Count(p => p.Item2 == 1) : 0;
+            // Save.Instrument, exactly as for the nodes. With `all`, every match was replaced.
+            var landed = swapped
+                ? perLabel.Select((p, i) => p.Item2 == 1 ? 1 : constants[i].All ? p.Item2 : 0).Sum()
+                : 0;
             return new(landed, perLabel, ambiguous, missing, seen);
         }
 
@@ -968,7 +975,14 @@ internal sealed class SwapTools(LvaiConnection connection)
         }
     }
 
-    internal sealed record ConstantSwap(string Label, string ClassPath)
+    /// <param name="All">
+    /// Replace EVERY constant carrying <paramref name="Label"/>, not only a label with exactly one
+    /// match (the user's decision of 2026-11-26, reversing the lean call of 2026-11-24): a grafted
+    /// CLD main VI of a bench build carried 14 state constants under one label, and the only way
+    /// to bind them was a regeneration with unique labels, so they shipped unbound. Opt-in per
+    /// entry; without it a shared label is still refused, because it cannot say which one is meant.
+    /// </param>
+    internal sealed record ConstantSwap(string Label, string ClassPath, bool All = false)
     {
         public static List<ConstantSwap> ParseAll(string? json)
         {
@@ -979,7 +993,13 @@ internal sealed class SwapTools(LvaiConnection connection)
                 var o = Object(entry, i, "constantsJson");
                 var label = Text(o, "label", i, "constantsJson");
                 var cls = Text(o, "class", i, "constantsJson");
-                return new ConstantSwap(label, Path.GetFullPath(cls));
+                var all = o["all"] switch
+                {
+                    null => false,
+                    JsonValue v when v.TryGetValue<bool>(out var b) => b,
+                    _ => throw new ArgumentException($"constantsJson[{i}] \"all\" must be true or false."),
+                };
+                return new ConstantSwap(label, Path.GetFullPath(cls), all);
             })];
         }
     }
