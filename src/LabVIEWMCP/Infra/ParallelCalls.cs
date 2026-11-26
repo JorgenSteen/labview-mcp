@@ -42,13 +42,20 @@ internal sealed class ParallelCalls(Func<DateTime> clock)
     /// its own project close, with no other agent anywhere. lvai_audit_files reads saved files and
     /// never reaches LabVIEW: run beside lvai_exec_state at the end of the ATM build of 2026-11-22,
     /// it cost the orchestrator the same 60 s before the project close.
+    ///
+    /// THE LOOKUPS, since 2026-11-26: lvai_vi_terminals, lvai_palette_index and lvai_example_index.
+    /// In a CLD bench build ONE builder sent four lvai_vi_terminals in one message, ended, and the
+    /// orchestrator's project close 42 s later was refused - no second agent anywhere. The two
+    /// indexes read the installation's files; lvai_vi_terminals reads the VI's file with our reader
+    /// on the pylabview default. WHAT THIS GIVES UP: on the grpc backend an uncached
+    /// lvai_vi_terminals is an export through LabVIEW, and it no longer shows a second agent.
     /// </summary>
     internal static readonly HashSet<string> NotCounted = new(StringComparer.Ordinal)
     {
         "lvai_status", "pylv_status", "lvai_labview_state", "lvai_list_labview_installations",
         "lvai_aixml_reference", "lvai_vi_server_reference", "lvai_lvproj_reference",
         "lvai_lvlib_reference", "lvai_dqmh_reference", "lvai_check_aixml", "lvai_check_build_contract",
-        "lvai_audit_files",
+        "lvai_audit_files", "lvai_vi_terminals", "lvai_palette_index", "lvai_example_index",
     };
 
     private sealed class Uncounted : IDisposable

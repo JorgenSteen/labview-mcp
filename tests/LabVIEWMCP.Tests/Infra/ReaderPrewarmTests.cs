@@ -60,6 +60,78 @@ public class ReaderPrewarmTests : IDisposable
         Assert.True(File.Exists(Path.Combine(dir, "0000000000000003.xml")));
     }
 
+    private static ReaderPrewarm.Coverage Counted(int cached) =>
+        new("warm", cached, cached, cached, 0, 0, 0, 100, 1, null);
+
+    /// <summary>
+    /// CLD bench build, 2026-11-26: pylv_status took 17 s for each of three builders, all of it the
+    /// coverage count reading 1082 sidecar files cold. A count inside the budget is handed out as
+    /// before; a slow one is not waited for - `unknown` on a first call, afterwards the previous
+    /// count with its age - and finishes in the background for the next call.
+    /// </summary>
+    [Fact]
+    public void A_slow_coverage_count_is_not_waited_for_and_the_last_one_is_served_with_its_age()
+    {
+        var now = new DateTime(2026, 11, 26, 10, 0, 0, DateTimeKind.Utc);
+        using var release = new ManualResetEventSlim(true);
+        var counts = 0;
+        var memo = new ReaderPrewarm.CoverageMemo(() =>
+        {
+            release.Wait();
+            return Counted(Interlocked.Increment(ref counts));
+        }, () => now, TimeSpan.FromMilliseconds(250));
+
+        // warm: the count arrives inside the budget and is current
+        var first = memo.Get();
+        Assert.Equal(1, first.Cached);
+        Assert.Equal(0, first.AgeSeconds);
+        Assert.Null(first.Note);
+
+        // cold: the count is held back; the caller gets the previous one, marked with its age
+        release.Reset();
+        now = now.AddSeconds(600);
+        var stale = memo.Get();
+        Assert.Equal(1, stale.Cached);
+        Assert.Equal(600, stale.AgeSeconds);
+        Assert.Contains("previous count", stale.Note);
+
+        // a second caller meanwhile shares that count instead of starting another
+        var pending = memo.Running;
+        Assert.NotNull(pending);
+        Assert.Equal(1, memo.Get().Cached);
+        Assert.Same(pending, memo.Running);
+
+        // it finishes in the background, and the next call has it
+        release.Set();
+        Assert.True(pending!.Wait(TimeSpan.FromSeconds(10)));
+        var next = memo.Get();
+        Assert.Equal(3, next.Cached);
+        Assert.Equal(0, next.AgeSeconds);
+    }
+
+    /// <summary>With no count finished yet a slow one answers `unknown` and says to ask again; a
+    /// count that throws is reported, not thrown into the status answer.</summary>
+    [Fact]
+    public void A_first_slow_or_failing_coverage_count_answers_unknown()
+    {
+        using var release = new ManualResetEventSlim(false);
+        var slow = new ReaderPrewarm.CoverageMemo(() => { release.Wait(); return Counted(5); },
+                                                  () => DateTime.UtcNow, TimeSpan.FromMilliseconds(100));
+        var unknown = slow.Get();
+        Assert.Equal("unknown", unknown.State);
+        Assert.Contains("ask again", unknown.Note);
+        var pending = slow.Running;
+        release.Set();
+        Assert.True(pending!.Wait(TimeSpan.FromSeconds(10)));
+        Assert.Equal(5, slow.Get().Cached);
+
+        var failing = new ReaderPrewarm.CoverageMemo(() => throw new IOException("cache folder gone"),
+                                                     () => DateTime.UtcNow, TimeSpan.FromSeconds(5));
+        var failed = failing.Get();
+        Assert.Equal("unknown", failed.State);
+        Assert.Contains("cache folder gone", failed.Note);
+    }
+
     /// <summary>
     /// The coverage pylv_status reports, read from the files with no read of a VI: an NI entry
     /// counts as cached, a VI the current reader failed on as unreadable (not missing), the rest
