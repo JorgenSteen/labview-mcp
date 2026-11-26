@@ -65,6 +65,29 @@ public class ViServerKnowledgeTests
         Assert.Contains("Image Directory", text);   // its terminal names come with it
     }
 
+    /// <summary>
+    /// CLD bench build, 2026-11-26: query="FP.,Control Value,Controls[]" cls="LV.VI" answered
+    /// "(no match)" under PROPERTIES, and the builder grepped the plugin's helper XML for 20 s.
+    /// Controls[] is on {LV.Panel}; the answer now says so. A term found on the class is not repeated.
+    /// </summary>
+    [Fact]
+    public void ATermMissingOnTheClassIsShownOnTheClassesThatHaveIt()
+    {
+        var text = KnowledgeTools.ViServerReference(query: "FP.,Control Value,Controls[]", cls: "LV.VI");
+
+        Assert.Contains("FP.Open", text);                       // still the class's own rows
+        Assert.Contains("NOT ON LV.VI", text);
+        Assert.Contains("'Controls[]'", text);
+        Assert.Contains("{LV.Panel}", text);
+        Assert.DoesNotContain("'FP.'", text);                   // found on LV.VI: no hint for it
+
+        var none = KnowledgeTools.ViServerReference(query: "Controls[]", cls: "LV.VI", kind: "properties");
+        Assert.Contains("Nothing matched", none);
+        Assert.Contains("{LV.Panel}", none);
+
+        Assert.DoesNotContain("NOT ON", KnowledgeTools.ViServerReference(query: "Controls[]"));
+    }
+
     [Fact]
     public void ExactClassWinsOverClassesThatMerelyContainTheText()
     {
