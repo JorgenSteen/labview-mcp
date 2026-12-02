@@ -191,8 +191,8 @@ internal sealed class RestartTools(LvaiConnection connection)
         labview-mcp's own unsaved scratch VIs (LVMCP Validate/Convert/DQMH/TD Carrier) block as
         `unsaved` too: no route closes them without a save prompt (measured), so the answer says
         "Don't Save - All" is safe for them rather than closing them.
-        THE GUARDS, in order: processes, windows, CPU, service (does lvai answer; on pylabview not
-        needed - the project and memory are read over ActiveX), active project
+        THE GUARDS, in order: processes, windows, CPU, service (does lvai answer; on pylabview NOT ASKED,
+        not needed - the project and memory are read over ActiveX), active project
         (projectPath = this session's project: saved and closed first when it is the active one; a
         different active project is never closed by this tool), memory (lvai_vis_in_memory's helper:
         on grpc never generated here - call that tool once at the session start; on pylabview

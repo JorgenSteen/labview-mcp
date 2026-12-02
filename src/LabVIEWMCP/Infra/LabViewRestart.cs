@@ -286,19 +286,28 @@ internal static class LabViewRestart
                     "it is the user's.");
 
             // ---------- 4. the service ----------
-            var service = await deps.ProbeService(ct);
-            _guards["service"] = new JsonObject
-            {
-                ["answers"] = service.Answers, ["port"] = service.Port, ["error"] = service.Error,
-            };
             // On pylabview the active project and the memory are read over ActiveX, so NI's service is
             // not needed for them - and on a LabVIEW older than 2025 it never comes. Measured 2026-11-12
             // by the labview skill on LabVIEW 2020: the restart refused even the LabVIEW its own server
-            // had started, for a service that station does not have.
+            // had started, for a service that station does not have. Since 2026-12-02 it is not even
+            // ASKED there: the probe was a fresh port discovery plus an RPC to LabVIEW's listeners
+            // (live check of the merged build: `service: {answers: true, port: 62635}` on a pylabview
+            // close), the scan upstream #157/#158 took out of pylv_status.
+            var service = deps.ReadsOverActiveX
+                ? new ServiceProbe(false, null, null)
+                : await deps.ProbeService(ct);
+            _guards["service"] = deps.ReadsOverActiveX
+                ? new JsonObject
+                {
+                    ["probed"] = false,
+                    ["neededFor"] = "nothing: on the pylabview route the active project and the memory are " +
+                                    "read over ActiveX, so NI's service is not asked",
+                }
+                : new JsonObject
+                {
+                    ["answers"] = service.Answers, ["port"] = service.Port, ["error"] = service.Error,
+                };
             var reads = service.Answers || deps.ReadsOverActiveX;
-            if (!service.Answers && deps.ReadsOverActiveX)
-                _guards["service"]!["neededFor"] = "nothing: on the pylabview route the active project and the " +
-                                                   "memory are read over ActiveX";
             if (!reads)
                 NeedGoAhead(GuardService, "The lvai service does not answer, so what is in memory and which " +
                     "project is active cannot be read. A helper may still run inside LabVIEW. The measured " +
