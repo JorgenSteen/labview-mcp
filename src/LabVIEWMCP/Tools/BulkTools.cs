@@ -56,6 +56,9 @@ internal sealed class BulkTools(LvaiConnection connection)
         A `.vim` target is refused (use lvai_make_malleable). A fault LabVIEW would accept silently
         and that cannot be repaired (`danglingParent`, `uidParentContradictsNesting`,
         `noRequiredInput`) stops it before anything is written.
+        REGENERATING AN EXISTING VI (export, edit, generate): its icon is kept when no `icon` is
+        given (`keptFromPreviousVi`), and the reader's export names every bound typedef instance
+        with ctl=, so the bindings - and the controls' descriptions - come back.
         `ok` is false when the pane breaches NI's style guide; the corrected conIdx values come back
         to paste into the AIXML. `ok: false` with `paneViolations` > 0 or `failedAtStep:
         execState` still means the .vi WAS WRITTEN. `diagramSize.withinBudget: false` (over
@@ -116,15 +119,26 @@ internal sealed class BulkTools(LvaiConnection connection)
             """)]
         string? icon = null,
         [Description("Return every step's full answer even on success")] bool verbose = false,
-        [Description(AixmlComposer.SearchFoldersDescription)] string? searchFolders = null,
-        [Description(ControlLook.StyleParameterDescription)] string? controlStyle = null)
+        [Description(ControlLook.StyleParameterDescription)] string? controlStyle = null,
+        [Description(ComposerSearch.ProjectPathDescription)] string? projectPath = null,
+        [Description(ComposerSearch.SearchDirsDescription)] string? searchDirs = null)
     {
-        if (AixmlComposer.UseSearchFolders(searchFolders) is { } badFolders) return badFolders;
+        var (folders, problem) = ComposerSearch.Resolve(projectPath, searchDirs);
+        if (problem is not null)
+            return Json.Error("badArguments", problem, new { projectPath, searchDirs, nothingWritten = true });
+        using var search = ComposerSearch.Use(folders, projectPath);
+        if (OnComposer(backend, "lvai_generate_vi") &&
+            await new StaleInMemoryGuard(connection).RefusalAsync([viPath], timeoutSeconds, ct) is { } stale)
+            return stale;
         var answer = await GenerateViAsync(aiXmlFilePath, viPath, openVI, measurePane, panePattern,
                                            timeoutSeconds, ct, measureDiagram, backend, cleanUpDiagram,
                                            cleanUpPanel, icon, controlStyle);
         return verbose ? answer : CompactGenerateAnswer(answer);
     }
+
+    /// <summary>Whether a call with this <paramref name="backend"/> goes through the pylabview composer.</summary>
+    internal static bool OnComposer(string? backend, string tool) =>
+        AixmlBackend.TryResolve(backend, tool, out var choice, out _) && choice.Name == AixmlBackend.PyLabview;
 
     /// <summary>
     /// lvai_generate_vi with every step's whole answer - what the server's own route tools call
@@ -150,26 +164,76 @@ internal sealed class BulkTools(LvaiConnection connection)
             return AixmlTools.WithBackend(Json.Error("controlLookRefused", lookRefusal,
                 new { aiXmlFilePath, nothingWritten = true }), choice);
         }
+        // visible= / disabled= / caption= / format= ON grpc: NI's schema is closed (Error -2628 for the whole document), so
+        // they are stripped and the answer says which controls lose their state - never in silence
+        var (stateless, stateIgnored) = choice.Name == AixmlBackend.PyLabview
+            ? (looked, (IReadOnlyList<string>)[]) : FrontPanelStateStripped(looked);
         var cleanDiagram = cleanUpDiagram ?? measureDiagram;
+        // A REGENERATION KEEPS THE VI'S ICON: an existing VI's 32x32 icon is read out (pylabview, no
+        // LabVIEW) before it is overwritten and put back instead of a derived one - unless an `icon`
+        // was asked for. An AF build (request of 2026-11-28, point 9) lost every icon on each edit.
+        var keptIcon = icon is null && measureDiagram && !openVI
+            ? await SaveExistingIconAsync(viPath, timeoutSeconds, ct) : null;
         string answer;
         try
         {
             answer = AixmlTools.WithBackend(await GenerateViCoreAsync(
-                looked, viPath, openVI, measurePane, panePattern, timeoutSeconds, measureDiagram,
+                stateless, viPath, openVI, measurePane, panePattern, timeoutSeconds, measureDiagram,
                 choice, cleanDiagram, cleanUpPanel ?? cleanDiagram, ct, look), choice);
         }
         finally
         {
+            if (stateless != looked && File.Exists(stateless)) File.Delete(stateless);
             if (looked != source && File.Exists(looked)) File.Delete(looked);
             if (source != aiXmlFilePath && File.Exists(source)) File.Delete(source);
         }
         answer = choice.Name == AixmlBackend.PyLabview ? WithUnmeasuredExecutability(answer)
                                                        : WithExecTrailerIgnored(answer, aiXmlFilePath);
+        answer = WithFrontPanelStateIgnored(answer, stateIgnored);
         if (xnodes.Count > 0)
             answer = await WithXNodesPlacedAsync(answer, viPath, xnodes, timeoutSeconds, ct);
-        return await WithIconAsync(answer, viPath, icon, measureDiagram && !openVI && KeptForOlderLabView(viPath) is null,
-                                   choice.Name,
-                                   timeoutSeconds, ct);
+        try
+        {
+            return await WithIconAsync(answer, viPath, icon, measureDiagram && !openVI && KeptForOlderLabView(viPath) is null,
+                                       choice.Name,
+                                       timeoutSeconds, ct, keptIcon);
+        }
+        finally
+        {
+            if (keptIcon is not null)
+                try { Directory.Delete(Path.GetDirectoryName(keptIcon)!, recursive: true); }
+                catch (IOException) { }
+        }
+    }
+
+    /// <summary>
+    /// The 32x32 icon of a VI that is about to be overwritten, as a PNG in a temp folder - read with
+    /// pylabview, no LabVIEW - or null when there is no VI, no pylabview, or the VI carries LabVIEW's
+    /// blank default (nothing worth keeping).
+    /// </summary>
+    internal async Task<string?> SaveExistingIconAsync(string viPath, int timeoutSeconds, CancellationToken ct)
+    {
+        if (!File.Exists(viPath) || PyLabview.Locate() is null) return null;
+        var dir = Path.Combine(Path.GetTempPath(), "LabVIEWMCP", "kept-icons", Guid.NewGuid().ToString("N")[..12]);
+        try
+        {
+            var answer = await new PyLabviewTools(connection).ExtractAsync(viPath, dir, annotate: false,
+                                                                            Math.Min(timeoutSeconds, 45), ct: ct);
+            var png = Directory.Exists(dir)
+                ? Directory.EnumerateFiles(dir, "*_icl8.png").FirstOrDefault() : null;
+            if (png is null || DefaultIcon.IsBlankIcon(png))
+            {
+                try { Directory.Delete(dir, recursive: true); } catch (IOException) { }
+                return null;
+            }
+            var kept = Path.Combine(dir, "kept-icon.png");
+            if (!IconImage.WritePylabviewIcl8AsLabview(png, kept)) File.Copy(png, kept, overwrite: true);
+            return kept;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            return null;
+        }
     }
 
     /// <summary>
@@ -216,10 +280,17 @@ internal sealed class BulkTools(LvaiConnection connection)
     /// whose class seed is still a path, repaired later by a Replace that keeps the icon).
     /// </summary>
     internal async Task<string> WithIconAsync(string answer, string viPath, string? icon, bool wanted,
-                                              string backend, int timeoutSeconds, CancellationToken ct)
+                                              string backend, int timeoutSeconds, CancellationToken ct,
+                                              string? keptIcon = null)
     {
         if (!wanted || !File.Exists(viPath) || Parsed(answer) is not JsonObject o) return answer;
         if (!IconWanted(o)) return answer;
+        if (keptIcon is not null && File.Exists(keptIcon))
+        {
+            var kept = await DefaultIcon.ApplyImageAsync(connection, viPath, keptIcon, backend, timeoutSeconds, ct);
+            kept["keptFromPreviousVi"] = true;
+            return DefaultIcon.AppendTo(answer, kept);
+        }
         var step = await DefaultIcon.ApplyAsync(connection, viPath, icon, DefaultIcon.Kind.Plain,
                                                 owner: null, backend, timeoutSeconds, ct);
         return DefaultIcon.AppendTo(answer, step);
@@ -255,7 +326,9 @@ internal sealed class BulkTools(LvaiConnection connection)
         try { text = File.ReadAllText(aiXmlFilePath); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return (aiXmlFilePath, null); }
         if (string.IsNullOrWhiteSpace(controlStyle)
-            && !System.Text.RegularExpressions.Regex.IsMatch(text, @"<(Control|Indicator)\b[^>]*\sctl\s*="))
+            // a Constant too: a document whose only ctl= sat on a Constant skipped the step and
+            // left the constant unbound, in silence (found 2026-11-29 on a queue's element type)
+            && !System.Text.RegularExpressions.Regex.IsMatch(text, @"<(Control|Indicator|Constant)\b[^>]*\sctl\s*="))
             return (aiXmlFilePath, null);
         var plan = ControlLook.Rewrite(text, controlStyle, LabViewContext.Resolve(aiXmlFilePath).Root);
         if (plan.Refusal is not null || plan.Aixml == text) return (aiXmlFilePath, plan);
@@ -362,12 +435,100 @@ internal sealed class BulkTools(LvaiConnection connection)
         try { text = File.ReadAllText(aiXmlFilePath); }
         catch (IOException) { return answer; }
         catch (UnauthorizedAccessException) { return answer; }
-        if (!AsksForReentrancy(text) || Parsed(answer) is not JsonObject o) return answer;
-        o["execTrailerIgnored"] = true;
-        o["note"] = (o["note"]?.GetValue<string>() ?? "") + " The <?lvmcp exec?> trailer asks for a " +
-                    "REENTRANT VI, and NI's converter ignores everything after </VI>: this VI is NOT " +
-                    "reentrant. Generate it on the pylabview backend, which writes the trailer.";
+        var reentrant = AsksForReentrancy(text);
+        var window = AsksForWindowBehavior(text);
+        var layout = AsksForWindowLayout(text);
+        if (!(reentrant || window || layout) || Parsed(answer) is not JsonObject o) return answer;
+        if (reentrant)
+        {
+            o["execTrailerIgnored"] = true;
+            o["note"] = (o["note"]?.GetValue<string>() ?? "") + " The <?lvmcp exec?> trailer asks for a " +
+                        "REENTRANT VI, and NI's converter ignores everything after </VI>: this VI is NOT " +
+                        "reentrant. Generate it on the pylabview backend, which writes the trailer.";
+        }
+        if (window)
+        {
+            o["windowTrailerIgnored"] = true;
+            o["note"] = (o["note"]?.GetValue<string>() ?? "") + " The <?lvmcp window?> trailer asks for a " +
+                        "window behavior NI's converter does not write (it ignores everything after </VI>): " +
+                        "set it with lvai_set_vi_execution windowBehavior, or generate on pylabview.";
+        }
+        if (layout)
+        {
+            o["windowTrailerIgnored"] = true;
+            o["note"] = (o["note"]?.GetValue<string>() ?? "") + " The <?lvmcp window?> trailer asks for the " +
+                        "panel window's place, size or scroll bars, and NI's converter ignores everything " +
+                        "after </VI>: the panel has the converter's default window. Generate on the pylabview " +
+                        "backend, which writes them.";
+        }
         return o.ToJsonString(Indented);
+    }
+
+    /// <summary>
+    /// The document to hand NI's converter: <paramref name="aiXmlFilePath"/> itself, or a copy
+    /// beside it with every <c>visible</c>/<c>disabled</c>/<c>caption</c>/<c>captionVisible</c>/<c>format</c> attribute removed (<see cref="FrontPanelState"/>),
+    /// which the caller deletes; and the labels that asked for a non-default state.
+    /// </summary>
+    internal static (string Source, IReadOnlyList<string> Ignored) FrontPanelStateStripped(string aiXmlFilePath)
+    {
+        string text;
+        try { text = File.ReadAllText(aiXmlFilePath); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return (aiXmlFilePath, []); }
+        var (aixml, ignored, stripped) = FrontPanelState.Strip(text);
+        if (!stripped) return (aiXmlFilePath, []);
+        var copy = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(aiXmlFilePath))!,
+                                Path.GetFileNameWithoutExtension(aiXmlFilePath) + $".fpstate-{Guid.NewGuid():N}.xml");
+        File.WriteAllText(copy, aixml);
+        return (copy, ignored);
+    }
+
+    /// <summary>
+    /// On grpc: <c>frontPanelStateIgnored</c> naming each control whose visible/disabled state, caption or display format NI's
+    /// converter cannot write - the attributes were stripped so the document is not refused whole.
+    /// </summary>
+    internal static string WithFrontPanelStateIgnored(string answer, IReadOnlyList<string> ignored)
+    {
+        if (ignored.Count == 0 || Parsed(answer) is not JsonObject o) return answer;
+        o["frontPanelStateIgnored"] = new JsonArray([.. ignored.Select(l => (JsonNode)l)]);
+        o["note"] = (o["note"]?.GetValue<string>() ?? "") + " visible=/disabled=/caption=/format= on " + ignored.Count +
+                    " control(s) were STRIPPED: NI's schema has none of them (an undeclared attribute refuses " +
+                    "the whole document), so these controls are visible, enabled, show their label with no " +
+                    "caption and keep the default display format. Generate on the pylabview backend, which writes them.";
+        return o.ToJsonString(Indented);
+    }
+
+    /// <summary>A <c>&lt;?lvmcp window behavior?&gt;</c> trailer asking for anything but the default
+    /// (behavior= anywhere in the window trailer, beside left/top/width/height/scrollBars).</summary>
+    internal static bool AsksForWindowBehavior(string aixml)
+    {
+        var end = aixml.LastIndexOf("</VI>", StringComparison.Ordinal);
+        return end >= 0 && System.Text.RegularExpressions.Regex.IsMatch(aixml[end..],
+            @"<\?lvmcp\s+window\s[^?]*\bbehavior=""(?!default"")[^""]+""");
+    }
+
+    /// <summary>A <c>&lt;?lvmcp window?&gt;</c> trailer naming the panel window's place or size
+    /// (left, top, width, height) - what LabVIEW's Clean Up Panel would move.</summary>
+    internal static bool AsksForWindowGeometry(string aixml) => WindowTrailerKeys(aixml)
+        .Any(k => k is "left" or "top" or "width" or "height");
+
+    /// <summary>A <c>&lt;?lvmcp window?&gt;</c> trailer naming scroll bars, place or size.</summary>
+    internal static bool AsksForWindowLayout(string aixml) => WindowTrailerKeys(aixml)
+        .Any(k => k is "left" or "top" or "width" or "height" or "scrollBars");
+
+    private static IEnumerable<string> WindowTrailerKeys(string aixml)
+    {
+        var end = aixml.LastIndexOf("</VI>", StringComparison.Ordinal);
+        if (end < 0) return [];
+        return System.Text.RegularExpressions.Regex.Matches(aixml[end..], @"<\?lvmcp\s+window\s+([^?]*)\?>")
+            .SelectMany(m => System.Text.RegularExpressions.Regex.Matches(m.Groups[1].Value, @"(\w+)=""")
+                                 .Select(p => p.Groups[1].Value))
+            .ToList();
+    }
+
+    private static string ReadTextOrEmpty(string path)
+    {
+        try { return File.ReadAllText(path); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return ""; }
     }
 
     internal static bool AsksForReentrancy(string aixml)
@@ -524,10 +685,19 @@ internal sealed class BulkTools(LvaiConnection connection)
             }
 
             var composed = choice.Name == AixmlBackend.PyLabview;
-            var convert = await aixml.ConvertAixmlToViAsync(throwaway?.Path ?? aiXmlFilePath,
+            // ON pylabview THE PATTERN IS COMPOSED IN, not only repaired afterwards (see
+            // AixmlComposer.DefaultPane); the repair below then finds it in place
+            var paneBefore = AixmlComposer.DefaultPane.Value;
+            if (composed && panePattern is { } composePane) AixmlComposer.DefaultPane.Value = composePane;
+            string convert;
+            try
+            {
+                convert = await aixml.ConvertAixmlToViAsync(throwaway?.Path ?? aiXmlFilePath,
                                                             viPath, openVI, timeoutSeconds,
                                                             checkExecutable: composed,
                                                             backend: choice.Name, ct: ct);
+            }
+            finally { AixmlComposer.DefaultPane.Value = paneBefore; }
             AddAt(steps, total, Step("convert", convert));
             // A WRITTEN but BROKEN VI answers ok:false too, which Failed() reads as a failure, so
             // this is decided first: until 2026-10-14 such a VI was reported as "the composer
@@ -543,23 +713,22 @@ internal sealed class BulkTools(LvaiConnection connection)
                     "indicators, never primitives): " +
                     (Parsed(convert)?["errors"] is JsonArray
                         ? "`errors` in the convert step holds the Error List's lines with their " +
-                          "explanation - fix those, or generate the same document with backend grpc."
+                          "explanation - fix those."
                         : "the Error List's lines were NOT read (`errorsNotReadBecause` in the " +
-                          "convert step) - ask lvai_exec_state for them, or generate the same " +
-                          "document with backend grpc."));
+                          "convert step) - ask lvai_exec_state for them."));
             if (composed && Failed(convert))
                 return Outcome(false, "convert", steps, total, viPath, null,
                     (Field(convert, "errorKind") == "composerRefused"
                         ? "The pylabview composer REFUSED the document, by name, and wrote nothing: "
                         : "The pylabview composer failed and wrote nothing: ") +
                     Field(convert, "errorMessage") + ". The composer covers a subset of what NI's " +
-                    "converter does (docs/aixml-backends.md); generate the same document with " +
-                    "backend grpc to compare.");
+                    "converter does (docs/aixml-backends.md): report the refusal as it stands. NI's " +
+                    "service is used only when the user asks for it.");
             if (composed && Field(convert, "openError") is { Length: > 0 } openError)
                 return Outcome(false, "convert", steps, total, viPath, null,
                     "THE VI WAS WRITTEN by the pylabview composer and LabVIEW could NOT OPEN it - " +
                     openError + ". A file LabVIEW refuses to load is broken, not unmeasured; " +
-                    "generate the same document with backend grpc to compare.");
+                    "report it with LabVIEW's message.");
             if (Failed(convert) && unresolved is not null &&
                 RouteFailure(ErrorCode(convert), Field(convert, "errorMessage"),
                              unresolved, throwaway!.ValidatedAs) is { } routeNote)
@@ -790,6 +959,33 @@ internal sealed class BulkTools(LvaiConnection connection)
                 steps.Add(looked);
                 if (looked["ok"]?.GetValue<bool>() != true)
                     cleanNote += " The custom controls were NOT all placed: " + looked["note"]?.GetValue<string>();
+                // A REPLACE THAT CHANGED A TERMINAL'S TYPE breaks the wires to it, and `executable`
+                // above was read BEFORE it: Process Samples of the week test (2026-11-30) answered
+                // ok true and was execState 0. The state is read again and decides.
+                if ((looked["replacements"] as JsonArray)?.OfType<JsonObject>()
+                        .Any(e => e["typeKept"]?.GetValue<bool>() == false) == true)
+                {
+                    var after = await (ReadExecState?.Invoke(viPath, timeoutSeconds, ct)
+                        ?? new ExecStateTools(connection).ReadAsync(
+                            viPath, helperAixmlPath: null, helperViPath: null,
+                            regenerateHelper: false, timeoutSeconds, ct: ct));
+                    steps.Add(new JsonObject
+                    {
+                        ["step"] = "execStateAfterControlLook",
+                        ["measured"] = after is { CouldNotOpen: false },
+                        ["execState"] = after?.State,
+                        ["meaning"] = after is null ? null : ExecStateTools.Meaning(after.State),
+                        ["errors"] = ExecStateTools.ErrorsNode(after),
+                    });
+                    return Outcome(false, "controlLook", steps, total, viPath, null,
+                        "THE VI WAS WRITTEN, and a ctl= Replace CHANGED the data type of a terminal " +
+                        "(`typeKept: false` in the controlLook step)" +
+                        (after is { CouldNotOpen: false, Broken: true }
+                            ? " - LabVIEW cannot run it now (execStateAfterControlLook). "
+                            : ". ") +
+                        "A .ctl must hold the terminal's own type; on an array Control or Indicator it " +
+                        "names the ELEMENT's type. Fix the ctl attribute and generate again.", route);
+                }
             }
             if (measureDiagram && !openVI && savingStepsAllowed)
             {
@@ -802,7 +998,25 @@ internal sealed class BulkTools(LvaiConnection connection)
                     cleanNote += " The block diagram constants were NOT tidied - labels may show: " +
                                  tidied["note"]?.GetValue<string>();
             }
-            if (cleanUpPanel && !openVI && savingStepsAllowed)
+            // AN AUTHORED PANEL WINDOW (<?lvmcp window left/top/width/height?>) is not handed to the
+            // panel clean-up: LabVIEW's Arrange FP MOVES AND RESIZES the window to fit the controls -
+            // measured 2026-12-01 on a composed 503 x 323 panel at (300, 200): 663 x 86 at (25, 94)
+            // after the step. The diagram layout, the constant tidy, a control Replace and the icon
+            // kept Panel Bounds and Show Scroll Bars exactly (docs/aixml-reference.md "Panel window").
+            if (cleanUpPanel && !openVI && savingStepsAllowed && composed && AsksForWindowGeometry(ReadTextOrEmpty(sourceAixml)))
+            {
+                AddAt(steps, total, new JsonObject
+                {
+                    ["step"] = "cleanUpPanel",
+                    ["ok"] = true,
+                    ["skipped"] = true,
+                    ["reason"] = "windowAuthored",
+                    ["note"] = "The AIXML authors the panel window's place or size (<?lvmcp window?>), and " +
+                               "LabVIEW's Clean Up Panel would move and resize that window to fit the " +
+                               "controls - so the panel was left as composed.",
+                });
+            }
+            else if (cleanUpPanel && !openVI && savingStepsAllowed)
             {
                 // the FRONT PANEL first, for every VI but the main one (the user's rule of
                 // 2026-10-12); a LabVIEW save like the diagram's, so it too precedes the size
@@ -1264,8 +1478,8 @@ internal sealed class BulkTools(LvaiConnection connection)
             if (execStep["measured"] is JsonValue m && m.TryGetValue<bool>(out var measured) && !measured)
                 compact["execStateMeasured"] = false;
         }
-        if (convertAnswer?["libraryMember"] is { } libraryMember)
-            compact["libraryMember"] = libraryMember.DeepClone();
+        if (convertAnswer?["libraryMembership"] is { } libraryMembership)
+            compact["libraryMembership"] = libraryMembership.DeepClone();
         if (convertAnswer?["executable"] is JsonValue executable)
             compact["executable"] = executable.DeepClone();
         else if (execStep?["execState"] is JsonValue stateNode && stateNode.TryGetValue<int>(out var state)
@@ -1276,6 +1490,10 @@ internal sealed class BulkTools(LvaiConnection connection)
         // made into the copy, and the pane's warnings when there are any
         var preCheck = (Named("validate")?["answer"] as JsonObject)?["preCheck"] ?? convertAnswer?["preCheck"];
         if (preCheck is not null) compact["preCheck"] = preCheck.DeepClone();
+        // a class method composed as its member: the class file was edited, which the caller
+        // must know (ClassMemberListing)
+        if (convertAnswer?["classMembership"] is JsonObject classMembership)
+            compact["classMembership"] = classMembership.DeepClone();
         if ((Named("repair")?["answer"] as JsonObject)?["repairs"] is { } repairs)
             compact["repairs"] = repairs.DeepClone();
         if (full["paneWarnings"] is JsonValue pw && pw.TryGetValue<int>(out var paneWarnings)
@@ -1322,9 +1540,6 @@ internal sealed class BulkTools(LvaiConnection connection)
         || (step["answer"] is JsonObject answer && Json.LooksFailed(answer))
         || (step["withinBudget"] is JsonValue within && within.TryGetValue<bool>(out var w) && !w);
 
-    private static string? StepName(JsonObject step) =>
-        step["step"] is JsonValue v && v.TryGetValue<string>(out var name) ? name : null;
-
     /// <summary>
     /// The VI's saved version and the running LabVIEW's, when the file is OLDER than that LabVIEW - which
     /// a composed VI is only when its project pins an older save version (AixmlComposer.PinnedTarget).
@@ -1337,6 +1552,9 @@ internal sealed class BulkTools(LvaiConnection connection)
         var running = $"{inUse - 2000}.0";
         return SaveVersions.Compare(version, running) < 0 ? (version, running) : null;
     }
+
+    private static string? StepName(JsonObject step) =>
+        step["step"] is JsonValue v && v.TryGetValue<string>(out var name) ? name : null;
 
     /// <summary>
     /// Step-level fields that say WHAT a successful step did, kept when the step is slimmed. Asked
@@ -1418,10 +1636,25 @@ internal sealed class BulkTools(LvaiConnection connection)
         [Description(AixmlBackend.ParameterDescription)] string? backend = null,
         CancellationToken ct = default,
         [Description("Return every step's full answer even on success")] bool verbose = false,
-        [Description(AixmlComposer.SearchFoldersDescription)] string? searchFolders = null,
-        [Description(ControlLook.StyleParameterDescription)] string? controlStyle = null)
+        [Description(ControlLook.StyleParameterDescription)] string? controlStyle = null,
+        [Description(ComposerSearch.ProjectPathDescription)] string? projectPath = null,
+        [Description(ComposerSearch.SearchDirsDescription)] string? searchDirs = null)
     {
-        if (AixmlComposer.UseSearchFolders(searchFolders) is { } badFolders) return badFolders;
+        var (folders, problem) = ComposerSearch.Resolve(projectPath, searchDirs);
+        if (problem is not null)
+            return Json.Error("badArguments", problem, new { projectPath, searchDirs, nothingWritten = true });
+        using var search = ComposerSearch.Use(folders, projectPath);
+        if (OnComposer(backend, "lvai_generate_vis"))
+        {
+            List<GenerationRequest>? requests = null;
+            try { requests = GenerationRequest.ParseAll(pairsJson); }
+            catch (ArgumentException) { }   // the batch itself answers badArguments
+            // ONE READING FOR THE BATCH: what is in memory BEFORE anything is written is what can
+            // be stale; an entry generated earlier in the batch is LabVIEW's new copy, not an old one
+            if (requests is not null &&
+                await new StaleInMemoryGuard(connection).RefusalAsync(requests.Select(r => r.Vi), timeoutSeconds, ct) is { } stale)
+                return stale;
+        }
         var answer = await GenerateVisAsync(pairsJson, openVI, measurePane, keepAixml, timeoutSeconds,
                                             backend, ct, controlStyle);
         return verbose ? answer : CompactGenerateVisAnswer(answer);
@@ -1473,9 +1706,11 @@ internal sealed class BulkTools(LvaiConnection connection)
                 .Select(i => (JsonNode?)JsonValue.Create(requests[i].Vi))
                 .ToArray();
 
+            var position = 0;
             foreach (var index in order)
             {
                 var request = requests[index];
+                CallProgress.Item("generate", position++, requests.Count, request.Vi);
                 if (!File.Exists(request.Aixml))
                 {
                     failed++;
@@ -1639,6 +1874,13 @@ internal sealed class BulkTools(LvaiConnection connection)
               CALLER not executable.
           {"op":"placeLabels","place":"9001:130,9002:140","side":"auto","gap":20}
               move diagram comments onto nodes; `side` auto|above|below.
+          {"op":"connection","terminal":"B","connection":"required"}
+              ONLY ON AN EXPLICIT REQUEST: set a pane terminal's required|recommended|optional
+              IN PLACE (panel, layout, icon kept). Writes the control's wrapper flags - the one
+              place LabVIEW reads - and both pane type slots. Refuses a label not on the pane, an
+              ambiguous label, a dynamic dispatch terminal and a password-protected VI. A caller
+              that leaves a now-required terminal unwired is BROKEN: the answer names the VIs in
+              the VI's folder that link to it (`possibleCallers`) - check them with lvai_exec_state.
         Every edit strips compiled code (`stripCompiled`); a VICD block left in the rebuilt file
         fails the call. The pylabview half needs no LabVIEW; closeProject and verify do, and are
         reported as skipped when LabVIEW is unreachable.
@@ -1785,6 +2027,12 @@ internal sealed class BulkTools(LvaiConnection connection)
                     "run the VI as it was before the edit - measured as a silently wrong result " +
                     "on 32-bit and reported as a crash on 64-bit. Do not use this VI; the bundle " +
                     "is kept.");
+
+            // 4b. a terminal made REQUIRED breaks every caller that leaves it unwired (measured
+            //     2026-12-01: "required input 'B' is not wired"), and nothing in this VI's own
+            //     verify shows that - so the callers are named here, from the files.
+            if (operations.Any(o => o.Op == "connection"))
+                steps.Add(CallerCheckStep(viPath, operations));
 
             // 5. verify - the third gate pylv_rebuild names and cannot check
             JsonObject? verifyStep = null;
@@ -1941,6 +2189,84 @@ internal sealed class BulkTools(LvaiConnection connection)
     }
 
     /// <summary>
+    /// After a <c>connection</c> operation: the VIs under the edited VI's folder that link to it,
+    /// and - when a terminal was made required - the warning that each one leaving it unwired is
+    /// now broken. LabVIEW reads only the CALLEE's flags (measured 2026-12-01: a caller built
+    /// against B recommended was broken once B was required), so a caller's own copy protects
+    /// nothing.
+    /// </summary>
+    private static JsonObject CallerCheckStep(string viPath, IReadOnlyList<Operation> operations)
+    {
+        var required = operations.Where(o => o.Op == "connection")
+            .Select(o => o.Tail[0]["--connection=".Length..])
+            .Where(spec => spec.StartsWith("required=", StringComparison.Ordinal))
+            .Select(spec => spec["required=".Length..])
+            .ToList();
+        var (callers, scanned, truncated) = PossibleCallers(viPath);
+        var list = new JsonArray();
+        foreach (var c in callers) list.Add(c);
+        return new JsonObject
+        {
+            ["step"] = "callerCheck",
+            ["madeRequired"] = new JsonArray([.. required.Select(r => (JsonNode)r)]),
+            ["possibleCallers"] = list,
+            ["scannedFiles"] = scanned,
+            ["scanTruncated"] = truncated,
+            ["warning"] = required.Count == 0
+                ? null
+                : $"{string.Join(", ", required.Select(r => $"'{r}'"))} is now REQUIRED: every " +
+                  "caller that leaves it unwired is BROKEN (LabVIEW: \"required input '<label>' is not " +
+                  "wired\"). Check each possibleCaller with lvai_exec_state. The list is a byte " +
+                  "search of the VI's folder for its file name - callers elsewhere are not seen.",
+        };
+    }
+
+    /// <summary>
+    /// Files under the VI's folder whose bytes hold the VI's file name as LabVIEW's link info
+    /// writes it: a length byte, then the name (measured on Pane Caller.vi, 2026-12-01). A byte
+    /// search, so it is "possible": a same-named VI elsewhere matches too, and so does a renamed
+    /// COPY of the VI, which holds its own original name the same way.
+    /// </summary>
+    internal static (List<string> Callers, int Scanned, bool Truncated) PossibleCallers(
+        string viPath, int maxFiles = 3000)
+    {
+        var full = Path.GetFullPath(viPath);
+        var name = Path.GetFileName(full);
+        var nameBytes = System.Text.Encoding.Latin1.GetBytes(name);
+        if (nameBytes.Length > 255) return ([], 0, false);
+        byte[] needle = [(byte)nameBytes.Length, .. nameBytes];
+
+        var callers = new List<string>();
+        var scanned = 0;
+        var truncated = false;
+        IEnumerable<string> files;
+        try
+        {
+            files = Directory.EnumerateFiles(Path.GetDirectoryName(full)!, "*.*",
+                    SearchOption.AllDirectories)
+                .Where(f => Path.GetExtension(f).ToLowerInvariant() is ".vi" or ".vim" or ".vit");
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        { return ([], 0, false); }
+
+        foreach (var file in files)
+        {
+            if (string.Equals(Path.GetFullPath(file), full, StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (scanned >= maxFiles) { truncated = true; break; }
+            scanned++;
+            try
+            {
+                if (new FileInfo(file).Length > 64L << 20) continue;
+                if (File.ReadAllBytes(file).AsSpan().IndexOf(needle) >= 0) callers.Add(file);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        }
+        callers.Sort(StringComparer.OrdinalIgnoreCase);
+        return (callers, scanned, truncated);
+    }
+
+    /// <summary>
     /// Whether a saved .vi still carries compiled code. The resource map names each block by its
     /// four-character type, so a VICD block leaves the ASCII bytes <c>VICD</c> in the file. Measured
     /// 2026-09-29: present in a VI converted while its callee was loaded, absent after
@@ -1992,7 +2318,7 @@ internal sealed class BulkTools(LvaiConnection connection)
             Op switch
             {
                 // conpane reads the whole bundle; the other two are diagram edits and need the heap.
-                "conpane" => [directory, .. Tail],
+                "conpane" or "connection" => [directory, .. Tail],
                 "retarget" => [mainXml, heapXml!, .. Tail],
                 _ => [heapXml!, .. Tail],
             };
@@ -2051,10 +2377,24 @@ internal sealed class BulkTools(LvaiConnection connection)
                     if (o["gap"] is { } gap) place.AddRange(["--gap", gap.GetValue<int>().ToString()]);
                     return new Operation(op, "pylv-place-labels.py", true, place);
 
+                case "connection":
+                    // Only on an explicit request (the user's rule of 2026-12-01): an existing
+                    // VI keeps its flags otherwise, so no tool issues this op on its own.
+                    var terminal = Text(o, "terminal", index, op);
+                    var connection = Text(o, "connection", index, op);
+                    if (connection is not ("required" or "recommended" or "optional"))
+                        throw new ArgumentException(
+                            $"operationsJson[{index}] \"connection\" is '{connection}'; it must be " +
+                            "required, recommended or optional.");
+                    // One argument, `=` form, so a label that starts with '-' is not read as an
+                    // option; the connection word comes first, so a label may hold '='.
+                    return new Operation(op, "pylv-conpane.py", false,
+                        [$"--connection={connection}={terminal}"]);
+
                 default:
                     throw new ArgumentException(
                         $"operationsJson[{index}] has op '{op}', which this build does not know. " +
-                        "The three are conpane, retarget and placeLabels.");
+                        "The four are conpane, connection, retarget and placeLabels.");
             }
         }
 

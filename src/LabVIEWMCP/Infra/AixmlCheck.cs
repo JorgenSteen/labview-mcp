@@ -150,6 +150,8 @@ internal static class AixmlCheck
         CheckWebBrowserReference(root, findings);
         CheckXNodeWrittenAsNode(root, findings);
         CheckExecTrailer(xml, findings);
+        CheckWindowTrailer(xml, findings);
+        CheckFrontPanelState(root, findings);
         CheckPrimitiveForConstant(root, findings);
         CheckErrorStatusUnbundled(root, findings);
         CheckReservedRange(elements, findings);
@@ -228,8 +230,17 @@ internal static class AixmlCheck
     /// per field with the class and error wires chained through. A WARNING: NI's converter on grpc
     /// was never measured on it.
     /// </summary>
+    /// <summary>
+    /// The LabVIEW release the composer writes for, read once per check; a test sets it. A class
+    /// property node warned on LabVIEW 2026 too, where it composes - noise in every build that used
+    /// one (the week test of 2026-11-30, four warnings on a VI that ran right). INFO there now.
+    /// </summary>
+    internal static Func<int?> ReleaseInUse { get; set; } = AixmlBackend.LabViewInUse;
+
     private static void CheckClassPropertyNode(XElement root, List<Finding> findings)
     {
+        int? release = null;
+        var releaseRead = false;
         foreach (var node in root.Descendants("Node"))
         {
             if ((string?)node.Attribute("_name") != "Property Node") continue;
@@ -240,13 +251,16 @@ internal static class AixmlCheck
                 .Where(p => p.Length == 2 && p[1].Trim().Length > 0)
                 .Select(p => $"`{cls}:{(p[0].Trim() == "write" ? "Write" : "Read")} {UnescapeAixml(p[1].Trim())}.vi`")
                 .ToList();
-            findings.Add(new Finding(Severity.Warning, "classPropertyNodeNotComposable",
+            if (!releaseRead) { release = ReleaseInUse(); releaseRead = true; }
+            var composes = release >= 2026;
+            findings.Add(new Finding(composes ? Severity.Info : Severity.Warning, "classPropertyNodeNotComposable",
                 $"A Property Node on a LabVIEW class ({UnescapeAixml(type).Trim()}) is composed by the pylabview "
                 + "composer, the default backend, for LabVIEW 2026 only, and refused for an older "
                 + "LabVIEW. There, call the class's accessor instead, one Call per field"
                 + (calls.Count > 0 ? $" ({string.Join(", ", calls)} by NI's default naming)" : "")
                 + ", with the class wire and the error wire chained through them; "
-                + "lvai_describe_class lists the accessors the class really has.",
+                + "lvai_describe_class lists the accessors the class really has."
+                + (composes ? $" LabVIEW {release} is in use here, so it composes - nothing to change." : ""),
                 (string?)node.Attribute("uid")));
         }
     }
@@ -1059,11 +1073,26 @@ internal static class AixmlCheck
             if (!DiscardsNonEmptyValue((string?)element.Attribute("type"))) continue;
             if ((string?)element.Attribute("value") is not { Length: > 0 } value) continue;
 
+            // SINCE 2026-11-29 the pylabview composer (the default) WRITES a timestamp literal -
+            // ISO 8601 or LabVIEW seconds - measured read back exactly by LabVIEW; only NI's
+            // converter still drops it. A literal it can read is information, one it cannot a
+            // warning: the composer refuses that one by name.
+            if (ComValues.Timestamp(LabVIEWMcp.Tools.ConstantTools.Unescape(value, keepSeparators: false)) is not null)
+            {
+                findings.Add(new Finding(Severity.Info, "timestampValueGrpcOnly",
+                    $"\"{element.Attribute("_name")?.Value ?? element.Name.LocalName}\" is a timestamp with " +
+                    $"value=\"{value}\": the pylabview composer (the default) writes it; NI's converter " +
+                    "(backend grpc) discards it and the VI comes out with an empty timestamp.",
+                    (string?)element.Attribute("uid")));
+                continue;
+            }
+
             findings.Add(new Finding(Severity.Warning, "timestampValueDiscarded",
                 $"\"{element.Attribute("_name")?.Value ?? element.Name.LocalName}\" is a timestamp "
-                + $"carrying value=\"{value}\", and ConvertAIXMLToVI DISCARDS it - measured, the "
-                + "export reads back value=\"\" with errorCode 0 throughout. There is no non-empty "
-                + "timestamp literal AIXML can express, so this cannot be repaired here. It matters "
+                + $"carrying value=\"{value}\", which is no timestamp literal: the pylabview composer "
+                + "refuses it, and NI's ConvertAIXMLToVI DISCARDS any value - measured, the export reads "
+                + "back value=\"\" with errorCode 0 throughout. Write ISO 8601 (2026-11-29T12:34:56.789Z) "
+                + "or LabVIEW seconds since 1904 (3847000000.5). It matters "
                 + "because a generated round-trip test authors the written value and the expected "
                 + "value in the same document: both vanish, the assertion compares empty with empty "
                 + "and PASSES while pinning nothing.",
@@ -1363,6 +1392,147 @@ internal static class AixmlCheck
                         + $"{key}=\"1\" or \"0\"."));
             }
         }
+    }
+
+    /// <summary>
+    /// The keys of the front panel window trailer, <c>&lt;?lvmcp window ...?&gt;</c> after
+    /// <c>&lt;/VI&gt;</c> (aixml2vi.py WINDOW_KEYS): VI Server's Panel Bounds as left/top/width/height,
+    /// scrollBars and the window behavior. The composer REFUSES any other key or a value it cannot
+    /// write, which costs a round trip - so both are named here first.
+    /// </summary>
+    internal static readonly IReadOnlyList<string> WindowTrailerKeys =
+        ["left", "top", "width", "height", "scrollBars", "behavior"];
+
+    /// <summary>The window behaviors the composer writes (aixml2vi.py WINDOW_BEHAVIORS).</summary>
+    internal static readonly IReadOnlyList<string> WindowBehaviors = ["default", "floating", "floating/auto-hide", "modal"];
+
+    /// <summary>Largest panel width/height and |left|, |top| the composer takes (aixml2vi.py WINDOW_MAX_SIZE/POS).</summary>
+    internal const int WindowMaxSize = 16384, WindowMaxPos = 16384;
+
+    private static readonly Regex WindowTrailer = new(@"<\?lvmcp\s+window\s+([^?]*)\?>", RegexOptions.Compiled);
+
+    /// <summary>
+    /// The window trailer (docs/aixml-reference.md "Panel window", measured 2026-12-01): every key
+    /// known, left/top/width/height integers (width and height 1..16384 px, the content area a
+    /// user sees), scrollBars true or false, behavior one of <see cref="WindowBehaviors"/>.
+    /// </summary>
+    private static void CheckWindowTrailer(string xml, List<Finding> findings)
+    {
+        var end = xml.LastIndexOf("</VI>", StringComparison.Ordinal);
+        if (end < 0) return;
+        foreach (Match trailer in WindowTrailer.Matches(xml, end))
+        {
+            foreach (Match pair in ExecPair.Matches(trailer.Groups[1].Value))
+            {
+                var (key, value) = (pair.Groups[1].Value, pair.Groups[2].Value);
+                string? problem = key switch
+                {
+                    "left" or "top" => !Regex.IsMatch(value, @"^-?\d+$") ? "is not an integer (pixels)"
+                        : Math.Abs(Pixels(value)) > WindowMaxPos
+                            ? $"lies beyond +-{WindowMaxPos} px" : null,
+                    "width" or "height" => !Regex.IsMatch(value, @"^-?\d+$") ? "is not an integer (pixels)"
+                        : Pixels(value) is < 1 or > WindowMaxSize
+                            ? $"must be 1..{WindowMaxSize} px - the panel's visible content area" : null,
+                    "scrollBars" => value is "true" or "false" ? null : "is not \"true\" or \"false\"",
+                    "behavior" => WindowBehaviors.Any(b => Squash(b) == Squash(value)) ? null
+                        : "is not one of " + string.Join(", ", WindowBehaviors),
+                    _ => null,
+                };
+                if (!WindowTrailerKeys.Contains(key))
+                    findings.Add(new Finding(Severity.Error, "windowTrailerUnknownKey",
+                        $"`{key}` in <?lvmcp window?> is not a window setting the composer writes, and it refuses " +
+                        "the whole document. Known: " + string.Join(", ", WindowTrailerKeys) + " - left/top/width/height " +
+                        "are VI Server's Panel Bounds (the content area, without the window frame)."));
+                else if (problem is not null)
+                    findings.Add(new Finding(Severity.Error, "windowTrailerValueInvalid",
+                        $"{key}=\"{value}\" in <?lvmcp window?> {problem}; the composer refuses the document."));
+            }
+        }
+
+        static string Squash(string s) => Regex.Replace(s.ToLowerInvariant(), "[^a-z]", "");
+        static long Pixels(string v) => long.TryParse(v, System.Globalization.NumberStyles.AllowLeadingSign,
+            System.Globalization.CultureInfo.InvariantCulture, out var n) ? n : long.MaxValue;
+    }
+
+    /// <summary>
+    /// <c>visible=</c> / <c>disabled=</c> / <c>captionVisible=</c> on a Control or Indicator
+    /// (<see cref="FrontPanelState"/>, measured 2026-12-01), and <c>caption=</c>: empty, or a
+    /// captionVisible without it, is an error. The composer REFUSES a value it does not know, which
+    /// costs a round trip - so it is named here first, as an error. On a Constant every one of them
+    /// is ignored by the composer: a warning. Kept equal to aixml_lint.check_front_panel_state.
+    /// </summary>
+    private static void CheckFrontPanelState(XElement root, List<Finding> findings)
+    {
+        foreach (var el in root.Descendants().Where(e => e.Name.LocalName is "Control" or "Indicator" or "Constant"))
+        {
+            foreach (var (attribute, allowed) in FrontPanelState.Values)
+            {
+                if ((string?)el.Attribute(attribute) is not { } value) continue;
+                var label = UnescapeAixml((string?)el.Attribute("_name") ?? "");
+                if (el.Name.LocalName == "Constant")
+                    findings.Add(new Finding(Severity.Warning, "frontPanelStateOnConstant",
+                        $"Constant '{label}' carries {attribute}=\"{value}\": a diagram constant has no front-panel "
+                        + "state, and the composer ignores it. Remove it.",
+                        (string?)el.Attribute("uid")));
+                else if (!allowed.Contains(value, StringComparer.Ordinal))
+                    findings.Add(new Finding(Severity.Error, "frontPanelStateUnknown",
+                        $"{el.Name.LocalName} '{label}': {attribute}=\"{value}\" is not one of "
+                        + string.Join(", ", allowed.Select(a => $"\"{a}\""))
+                        + " - the composer refuses the whole document. " + (attribute == "captionVisible"
+                            ? "captionVisible=\"false\" keeps the caption hidden; omit it for a shown caption."
+                            : "disabled=\"true\" is Disabled, disabled=\"grayed\" Disabled and Grayed Out, "
+                              + "visible=\"false\" hidden; omit either for the default (visible, enabled)."),
+                        (string?)el.Attribute("uid")));
+            }
+            // caption= is free TEXT: a Constant has none, an empty one and a captionVisible
+            // without it are refused by the composer (aixml2vi.caption_wanted)
+            var uid = (string?)el.Attribute("uid");
+            var name = UnescapeAixml((string?)el.Attribute("_name") ?? "");
+            var caption = (string?)el.Attribute(FrontPanelState.CaptionAttribute);
+            if (el.Name.LocalName == "Constant")
+            {
+                if (caption is not null)
+                    findings.Add(new Finding(Severity.Warning, "frontPanelStateOnConstant",
+                        $"Constant '{name}' carries caption=\"{caption}\": a diagram constant has no caption, and "
+                        + "the composer ignores it. Remove it.", uid));
+                if ((string?)el.Attribute(FrontPanelState.FormatAttribute) is { } constantFormat)
+                    findings.Add(new Finding(Severity.Warning, "frontPanelStateOnConstant",
+                        $"Constant '{name}' carries format=\"{constantFormat}\": the composer writes a display format "
+                        + "on a front-panel Control or Indicator only and ignores it here. Remove it.", uid));
+                continue;
+            }
+            CheckDisplayFormat(el, name, uid, findings);
+            if (caption is { Length: 0 })
+                findings.Add(new Finding(Severity.Error, "captionEmpty",
+                    $"{el.Name.LocalName} '{name}': caption=\"\" - the composer refuses the whole document. A "
+                    + "caption needs text; omit caption= for none (the label is shown).", uid));
+            else if (caption is null && el.Attribute("captionVisible") is not null)
+                findings.Add(new Finding(Severity.Error, "captionVisibleWithoutCaption",
+                    $"{el.Name.LocalName} '{name}': captionVisible= without caption= - the composer refuses the "
+                    + "whole document. caption=\"text\" is a shown caption (label hidden); add "
+                    + "captionVisible=\"false\" for a hidden caption with its own text.", uid));
+        }
+    }
+
+    /// <summary>
+    /// <c>format=</c> on a Control or Indicator (<see cref="FrontPanelState.FormatTypes"/>, measured
+    /// 2026-12-01): the composer REFUSES an empty string, one with no numeric conversion and a
+    /// non-numeric type - each named here first, as an error. Deliberately minimal: text around the
+    /// conversion (<c>%.1f VA</c>) is LabVIEW's. Kept equal to aixml_lint.check_front_panel_state.
+    /// </summary>
+    private static void CheckDisplayFormat(XElement el, string name, string? uid, List<Finding> findings)
+    {
+        if ((string?)el.Attribute(FrontPanelState.FormatAttribute) is not { } raw) return;
+        var format = UnescapeAixml(raw);
+        if (FrontPanelState.FormatProblem(format) is { } problem)
+            findings.Add(new Finding(Severity.Error, "formatInvalid",
+                $"{el.Name.LocalName} '{name}': {problem} - the composer refuses the whole document.", uid));
+        else if (!FrontPanelState.TakesFormat((string?)el.Attribute("type")))
+            findings.Add(new Finding(Severity.Error, "formatNotNumeric",
+                $"{el.Name.LocalName} '{name}': format= on type \"{(string?)el.Attribute("type")}\" - a display format "
+                + "is written on a numeric control only (int8 ... uint64, single, double, extended, a floating-point "
+                + "number with a unit); enums, complex and fixed-point are not measured. The composer refuses the "
+                + "whole document. Remove it.", uid));
     }
 
     /// <summary>The longest diagram comment measured rendering whole; kept equal to the lint's.</summary>

@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text;
 using System.Text.Json.Nodes;
 using System.Xml;
 using System.Xml.Linq;
@@ -94,7 +95,33 @@ internal static class LvNativeValue
         }
         if (tag == "Cluster") return TryCluster(element, out value);
         if (tag == "Array") return TryArray(element, out value);
+        if (tag == "Object") return TryObject(element, out value);
         return false;
+    }
+
+    /// <summary>
+    /// A LabVIEW CLASS OBJECT as Flatten To XML writes it: <c>&lt;Object&gt;</c> with its
+    /// <c>Class</c> and one <c>Cluster</c> of private data per inheritance level, each named after
+    /// its class. Native form: <c>{"class": "Counter.lvclass", "data": {"Counter.lvclass":
+    /// {"Count": 3}}}</c>. Until 2026-11-30 it decoded to nothing - the fix test read a Counter
+    /// object with `xml` and `value: null`.
+    /// </summary>
+    private static bool TryObject(XElement element, out JsonNode? value)
+    {
+        value = null;
+        var data = new JsonObject();
+        foreach (var level in element.Elements("Cluster"))
+        {
+            if (!TryCluster(level, out var levelValue)) return false;
+            var name = level.Element("Name")?.Value is { Length: > 0 } n ? n : $"level {data.Count}";
+            data[name] = levelValue;
+        }
+        value = new JsonObject
+        {
+            ["class"] = element.Element("Class")?.Value,
+            ["data"] = data,
+        };
+        return true;
     }
 
     /// <summary>The value elements of a container: every child but its Name, NumElts and Dimsize.</summary>
@@ -186,6 +213,27 @@ internal static class LvNativeValue
             DtdProcessing = DtdProcessing.Prohibit,
         };
         return XElement.Load(reader, LoadOptions.None);
+    }
+
+    /// <summary>
+    /// The element as text, the way XElement.ToString writes it, but WITHOUT the XML character
+    /// check: a string holding ESC (0x1B) or ETB (0x17) is a legal LabVIEW value and an illegal XML
+    /// character, and ToString threw "'\u001B', hexadecimal value 0x1B, is an invalid character" -
+    /// which failed the WHOLE run, inputs and other outputs included (request of 2026-11-28, point
+    /// 15; reproduced 2026-11-29 with a string constant `a\1Bb\17c` wired to an indicator).
+    /// </summary>
+    public static string ToXmlText(XElement element)
+    {
+        var settings = new XmlWriterSettings
+        {
+            OmitXmlDeclaration = true,
+            Indent = true,
+            CheckCharacters = false,
+            ConformanceLevel = ConformanceLevel.Fragment,
+        };
+        var text = new StringBuilder();
+        using (var writer = XmlWriter.Create(text, settings)) element.WriteTo(writer);
+        return text.ToString();
     }
 
     /// <summary>

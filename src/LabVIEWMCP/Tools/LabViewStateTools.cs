@@ -266,6 +266,33 @@ internal sealed class LabViewStateTools(LvaiConnection connection)
               $"(pid {reached["pid"]?.ToString() ?? "?"}). If your project is open in another one, close the one you " +
               $"do not use, or pin yours with \"{LabViewContext.ExeSetting}\" in {ServerSettings.FilePath}.";
 
+    /// <summary>
+    /// Every VI LabVIEW holds in its main instance and in the active project's, by path - for a
+    /// tool that is about to overwrite files (<see cref="StaleInMemoryGuard"/>). Null when neither
+    /// instance could be read; nothing is opened, the helpers only list.
+    /// </summary>
+    internal async Task<Dictionary<string, (string Context, bool Modified)>?> PathsInMemoryAsync(
+        int timeoutSeconds, CancellationToken ct)
+    {
+        var found = new Dictionary<string, (string, bool)>(StringComparer.OrdinalIgnoreCase);
+        var readAny = false;
+        foreach (var target in new[] { Contexts.Main, Contexts.Project })
+        {
+            var one = await ReadInstanceAsync(target, null, explicitly: false, regenerateHelper: false,
+                timeoutSeconds, ct, reading =>
+                {
+                    foreach (var e in reading.Entries)
+                        if (e.Path is { Length: > 0 } path)
+                        {
+                            try { found[Path.GetFullPath(path)] = (target, e.Modified); }
+                            catch (Exception x) when (x is ArgumentException or NotSupportedException or PathTooLongException) { }
+                        }
+                });
+            readAny |= one["state"]?.GetValue<string>() is "read" or "noActiveProject";
+        }
+        return readAny ? found : null;
+    }
+
     /// <summary>The instances lvai_vis_in_memory can read.</summary>
     internal static class Contexts
     {
@@ -283,7 +310,8 @@ internal sealed class LabViewStateTools(LvaiConnection connection)
     /// `state` is read, noActiveProject, otherProjectActive or notRead.
     /// </summary>
     private async Task<JsonObject> ReadInstanceAsync(string target, string? projectPath, bool explicitly,
-                                                     bool regenerateHelper, int timeoutSeconds, CancellationToken ct)
+                                                     bool regenerateHelper, int timeoutSeconds, CancellationToken ct,
+                                                     Action<VisInMemoryReading>? onReading = null)
     {
         var file = target == Contexts.Project ? ProjectHelperAixmlFileName : MemoryHelperAixmlFileName;
         var result = new JsonObject { ["context"] = target, ["instance"] = InstanceText(target) };
@@ -352,6 +380,7 @@ internal sealed class LabViewStateTools(LvaiConnection connection)
         var installationRoot = LabViewState.Take(Win32LabViewMachine.Instance).Single?.Path is { } exe
             ? Path.GetDirectoryName(exe) : null;
         var reading = VisInMemory.Parse(lines, helperNames, installationRoot);
+        onReading?.Invoke(reading);
         result["state"] = "read";
         foreach (var (key, value) in reading.ToJson())
             result[key] = value?.DeepClone();

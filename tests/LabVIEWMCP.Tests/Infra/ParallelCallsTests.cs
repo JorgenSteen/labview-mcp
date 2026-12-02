@@ -47,6 +47,29 @@ public sealed class ParallelCallsTests
     }
 
     /// <summary>
+    /// Issue #163 live test, 2026-11-28: lvai_job_status collecting a late lvai_add_to_library
+    /// overlapped that job, and the project close right after was refused for 60 s. Collecting is
+    /// no new work - neither by the status tool nor by the same call sent again (NotEntered).
+    /// </summary>
+    [Fact]
+    public void Collecting_a_late_call_does_not_arm_the_window()
+    {
+        var clock = new Clock();
+        var calls = new ParallelCalls(() => clock.Now);
+
+        clock.At(14, 23);
+        var job = calls.Enter("lvai_add_to_library");          // late, still counted while it works
+        clock.At(14, 26);
+        using (calls.Enter("lvai_job_status")) { }
+        using (ParallelCalls.NotEntered) { }                    // the same call again, collecting
+        clock.At(14, 29);
+        job.Dispose();
+
+        using var close = calls.Enter("lvai_close_active_project");
+        Assert.Null(calls.ProjectChangeRefusal("lvai_close_active_project"));
+    }
+
+    /// <summary>
     /// Branch_Retest, 2026-11-12: an agent's two status calls side by side at its start cost it the
     /// 60 s window before its own project close. Status and knowledge calls are not counted.
     /// </summary>
@@ -87,6 +110,34 @@ public sealed class ParallelCallsTests
         clock.At(18, 12);
         using var close = calls.Enter("lvai_close_active_project");
         Assert.Null(calls.ProjectChangeRefusal("lvai_close_active_project"));
+    }
+
+    /// <summary>
+    /// DosingLine, 2026-11-27: after the last agent had finished, the orchestrator ran lvai_exec_state
+    /// beside lvai_coercion_dots, and its own close was refused for 60 s. Two reads overlapping are
+    /// not the evidence; a read beside a write still is, and a read still running still refuses.
+    /// </summary>
+    [Fact]
+    public void Reads_side_by_side_do_not_arm_the_window_but_a_read_beside_a_write_does()
+    {
+        var clock = new Clock();
+        var calls = new ParallelCalls(() => clock.Now);
+
+        clock.At(20, 0);
+        var exec = calls.Enter("lvai_exec_state");
+        var dots = calls.Enter("lvai_coercion_dots");
+        dots.Dispose(); exec.Dispose();
+        clock.At(20, 2);
+        using (var close = calls.Enter("lvai_close_active_project"))
+            Assert.Null(calls.ProjectChangeRefusal("lvai_close_active_project"));
+
+        clock.At(21, 0);
+        var generate = calls.Enter("lvai_generate_vi");
+        var read = calls.Enter("lvai_exec_state");
+        read.Dispose(); generate.Dispose();
+        clock.At(21, 5);
+        using var again = calls.Enter("lvai_close_active_project");
+        Assert.NotNull(calls.ProjectChangeRefusal("lvai_close_active_project"));
     }
 
     /// <summary>A status call beside real work is still not the evidence; the work overlapping is.</summary>
@@ -249,4 +300,12 @@ public sealed class ParallelCallsTests
         Assert.Empty(DeferredSourceOnly.Take(@"C:\build\App.lvproj"));
         Assert.Equal([@"C:\other\Main.vi"], DeferredSourceOnly.Take(@"C:\other\Other.lvproj"));
     }
+
+    /// <summary>The second fix test of 2026-11-30: a convert beside coercion_dots armed the window.</summary>
+    [Theory]
+    [InlineData("lvai_convert_vi_to_aixml")]
+    [InlineData("lvai_convert_vis_to_aixml")]
+    [InlineData("lvai_check_aixml")]
+    public void An_export_or_a_check_is_a_read(string tool) =>
+        Assert.Contains(tool, ParallelCalls.ReadOnly);
 }

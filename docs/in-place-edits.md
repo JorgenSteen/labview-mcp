@@ -351,3 +351,51 @@ wipe directly, but needs a pylabview read of every caller twice and a parser for
 data - a lot of tool for one LabVIEW defect. Callers are NOT re-read for executability after the
 save either: it would not have seen this wipe (the callers stayed executable). The backups make
 the loss recoverable; the description tells the agent to run the callers' tests.
+
+## 9. Several files, and a VI's callers (2026-11-27, DosingLine)
+
+An agent widened `Flow` from U16 to I32 in four VIs of one library (three private subVIs and the
+GUI that calls them), in a project pinned to 20.0. Every file kept 20.0, and the run showed three
+gaps, closed that day:
+
+- **One call per file.** Four VIs cost four model turns, each re-opening the project. `editsJson`
+  takes them in one call: `[{"filePath":..,"controls":{"Flow":"I32"}},..]`; the first failure
+  stops the batch, the files before it stay written, `edits` holds each file's full answer.
+- **A VI's callers were left unsaved.** A changed pane numeric changes the call nodes of the VI's
+  callers in memory; only a `.ctl`'s callers were saved. The agent was safe only because it
+  edited the caller as well - an unsaved VI is what raises the modal "Save changes?" on a close.
+  With `projectPath`, a `.vi` whose FRONT-PANEL numerics change now has its callers saved the same
+  way (`callersSaved`, backed up first); a change of constants only touches no caller.
+- **No version on a clean answer.** Both tools now answer `savedAs`, the saved file's version, so
+  an agent in a pinned project needs no `lvai_save_for_previous dryRun` to see the pin was kept.
+
+Not measured yet against LabVIEW: the batch and the caller save of a `.vi` (unit tests cover the
+argument parsing; the caller save takes the `.ctl` route measured in §3).
+
+## 10. A regeneration keeps the icon, the typedef bindings and the descriptions (2026-11-29)
+
+An Actor Framework build (request of 2026-11-28, point 9) reported that every edit is a full
+regeneration that "loses diagram layout and the icon, drops typedef bindings on panes". Three
+things change that, all measured on LabVIEW 2026 with `Use Config.vi` (a `Config.ctl` control,
+indicator and constant, all bound) and `Use Jobs.vi` (a queue-refnum typedef on its pane):
+
+- **The icon.** `lvai_generate_vi` over an EXISTING VI, with no `icon` given, reads the old 32x32
+  icon out of the file with pylabview before it is overwritten and puts it back with
+  `lvai_set_vi_icon`'s image route (`keptFromPreviousVi`). pylabview paints icl8 index 0 as
+  `F1F1F1` where LabVIEW means white; set back as it was, LabVIEW stored `DDDDDD` and 626 background
+  pixels came back darker, so `F1F1F1` is written as white (`IconImage.WritePylabviewIcl8AsLabview`).
+  After that the icon came back pixel-identical in icl8, icl4 and the 1-bit ICON. LabVIEW's blank
+  default (the composer skeleton's icon) is not kept: such a VI gets a derived one as before.
+- **The bindings.** The reader writes `ctl="<.ctl>"` on every exported Control, Indicator and
+  uniquely labelled Constant that is a typedef instance in the file: a TDCC link's
+  `LinkOffsetList` names the uids of the objects bound to it (0x78 = 120, the uid the export
+  writes), its `LinkSavePathRef` the file, relative to the VI. Export, edit, generate: all three
+  instances were TDCC-linked to `Config.ctl` again, and a second export wrote the same `ctl=`.
+- **The descriptions.** `{LV.Control} Replace` - the step that binds - dropped the control's
+  description; the replace helper (`scripts/lvai_replace_image_display.xml`) now reads it before and
+  writes it onto the new control (cast with To More Specific Class - the Replace output is not
+  typed Control, and writing on it broke the helper). Measured: the description an edit gave
+  `Config in` survived the regeneration.
+
+**Not kept: the diagram layout.** The nodes are new objects; our layout engine lays them out
+again, and since 2026-11-29 a layout that loses a wire is rolled back (`wiresLost`).

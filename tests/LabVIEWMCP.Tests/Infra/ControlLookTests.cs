@@ -87,6 +87,32 @@ public sealed class ControlLookTests : IDisposable
     }
 
     [Fact]
+    public void A_ctl_attribute_on_an_array_replaces_its_element_and_an_array_constant_is_refused()
+    {
+        // the week test of 2026-11-30: ctl= on array{cluster} Samples replaced the WHOLE array from
+        // the element typedef, the terminal became the scalar cluster and the VI broke
+        var ctl = Path.Combine(root, "vi.lib", "NXG_controls", "String", "String Control NI_NXG.ctl")
+            .Replace("\\", "\\5C");
+        var arrays = $"""
+            <VI _name="a.vi" description="x">
+              <Control _name="Samples" ctl="{ctl}" type="array{"{"}string{"}"}" value="[]" outputs="value:4200.value" uid="4200" uid_parent="root"/>
+              <Indicator _name="Name" ctl="{ctl}" type="string" value="" inputs="value:" uid="4201" uid_parent="root"/>
+            </VI>
+            """;
+
+        var plan = ControlLook.Rewrite(arrays, null, root);
+
+        Assert.Null(plan.Refusal);
+        var map = plan.Replacements.ToDictionary(r => r.Label);
+        Assert.True(map["Samples"].ArrayElement);
+        Assert.False(map["Name"].ArrayElement);
+
+        var constant = ControlLook.Rewrite(
+            arrays.Replace("""<Control _name="Samples" """, """<Constant _name="Samples" """), null, root);
+        Assert.Contains("ARRAY constant", constant.Refusal);
+    }
+
+    [Fact]
     public void Generate_detects_a_ctl_attribute_without_any_controlStyle()
     {
         // the live check of 2026-11-19 found this path dead: the detection regex lvai_generate_vi
@@ -108,6 +134,18 @@ public sealed class ControlLookTests : IDisposable
         var (same, none) = BulkTools.ControlLookPlan(missing, null);
         Assert.Equal(missing, same);
         Assert.Null(none);
+
+        // a document whose ONLY ctl= is on a Constant: the same check skipped it and left the
+        // constant unbound with no controlLook step (found 2026-11-29, a queue's element type)
+        var constantOnly = Path.Combine(root, "ctl-constant-only.xml");
+        File.WriteAllText(constantOnly, $"""
+            <VI _name="q.vi" description="x">
+              <Constant _name="Job" ctl="{ctl.Replace("\\", "\\5C")}" type="string" value="" outputs="value:4200.value" uid="4200" uid_parent="root"/>
+            </VI>
+            """);
+        var (_, constantPlan) = BulkTools.ControlLookPlan(constantOnly, controlStyle: null);
+        Assert.NotNull(constantPlan);
+        Assert.True(Assert.Single(constantPlan.Replacements).IsConstant);
     }
 
     [Fact]
@@ -168,4 +206,29 @@ public sealed class ControlLookTests : IDisposable
     [Fact]
     public void The_look_check_script_ships_beside_the_composer() =>
         Assert.True(File.Exists(Support.RepoTree.Path("scripts", "aixml-pylabview", "panel_colours.py")));
+
+    /// <summary>A CONSTANT takes ctl= too: with a typedef .ctl it becomes an instance of it (measured
+    /// 2026-11-29 on Use Config.vi - a second TDCC link, its value [2,b] kept). It is replaced by its
+    /// own helper, takes no controlStyle, and its attribute never reaches a backend either.</summary>
+    [Fact]
+    public void A_constant_with_ctl_is_replaced_and_takes_no_style()
+    {
+        var ctl = Path.Combine(root, "Config.ctl");
+        File.WriteAllText(ctl, "");
+        var doc = $$"""
+            <VI _name="Probe.vi" description="probe">
+              <Constant _name="default config" ctl="{{ctl}}" type="cluster{double.Gain,string.Name}" value="[2,b]" outputs="value:4202.v" uid="4202" uid_parent="root"/>
+              <Constant _name="plain" type="int32" value="0" outputs="value:4203.v" uid="4203" uid_parent="root"/>
+            </VI>
+            """;
+        var plan = ControlLook.Rewrite(doc, "fuse", root);
+
+        Assert.Null(plan.Refusal);
+        var r = Assert.Single(plan.Replacements);
+        Assert.True(r.IsConstant);
+        Assert.Equal("default config", r.Label);
+        Assert.DoesNotContain("ctl=", plan.Aixml, StringComparison.Ordinal);
+        Assert.Equal("cluster{double.Gain,string.Name}",
+                     ControlLook.TypesOf(XElement.Parse(plan.Aixml))[ControlLook.ConstantKey("default config")]);
+    }
 }

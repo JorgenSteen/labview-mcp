@@ -49,6 +49,36 @@ internal sealed class ParallelCalls(Func<DateTime> clock)
         "lvai_aixml_reference", "lvai_vi_server_reference", "lvai_lvproj_reference",
         "lvai_lvlib_reference", "lvai_dqmh_reference", "lvai_check_aixml", "lvai_check_build_contract",
         "lvai_audit_files",
+        // collects a late call by its id; the call itself still counts until its work ends. Counted,
+        // it overlapped its own job and refused the project close right after (issue #163 live
+        // test, 2026-11-28: projectChangeWhileParallel naming lvai_add_to_library, lvai_job_status)
+        "lvai_job_status",
+    };
+
+    /// <summary>
+    /// The answer of <see cref="Enter"/> for a call that is not counted - a repeat that only
+    /// COLLECTS a late call of the same key (<see cref="LateCalls.IsPending"/>).
+    /// </summary>
+    internal static IDisposable NotEntered => Uncounted.Instance;
+
+    /// <summary>
+    /// Calls that READ LabVIEW (a helper VI may run) and write no file of the user's. They take part
+    /// in the in-flight count, but an overlap made ONLY of such calls does not arm the window: on
+    /// 2026-11-27 (DosingLine) the orchestrator ran lvai_exec_state beside lvai_coercion_dots after
+    /// the last agent had finished, and its own project close was refused for 60 s. An overlap
+    /// that includes any other call - a generate, a save - still arms it, and a read still running
+    /// when a project change is asked for still refuses it.
+    /// </summary>
+    internal static readonly HashSet<string> ReadOnly = new(StringComparer.Ordinal)
+    {
+        "lvai_exec_state", "lvai_coercion_dots", "lvai_error_list", "lvai_describe_vi",
+        "lvai_describe_project", "lvai_describe_class", "lvai_describe_ctl", "lvai_vi_terminals",
+        "lvai_connector_pane", "lvai_vis_in_memory", "lvai_palette_index", "lvai_example_index",
+        "lvai_check_links", "lvai_read_icons", "pylv_extract", "pylv_route",
+        // the exports write only the AIXML file they were asked for, and the check needs no
+        // LabVIEW at all: a convert beside coercion_dots refused the orchestrator's own project
+        // open for 60 s (second fix test, 2026-11-30)
+        "lvai_convert_vi_to_aixml", "lvai_convert_vis_to_aixml", "lvai_check_aixml",
     };
 
     private sealed class Uncounted : IDisposable
@@ -64,7 +94,8 @@ internal sealed class ParallelCalls(Func<DateTime> clock)
         lock (_gate)
         {
             var id = ++_next;
-            if (_inFlight.Count > 0)
+            if (_inFlight.Count > 0 &&
+                !(ReadOnly.Contains(tool) && _inFlight.Values.All(ReadOnly.Contains)))
             {
                 _lastOverlap = clock();
                 _lastOverlapTools = [.. _inFlight.Values.Append(tool).Distinct().Order()];

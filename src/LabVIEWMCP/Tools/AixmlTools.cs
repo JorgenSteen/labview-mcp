@@ -49,6 +49,7 @@ internal sealed class AixmlTools(LvaiConnection connection)
     {
         if (!AixmlBackend.TryResolve(backend, "lvai_convert_vi_to_aixml", out var choice, out var badBackend))
             return AixmlBackend.Refusal(badBackend);
+        if (CtlRefusal(viPath) is { } ctl) return ctl;
         return choice.Name == AixmlBackend.PyLabview
             ? await ReadWithComposerAsync(viPath, aiXmlFilePath, returnContent, maxContentChars,
                                           timeoutSeconds, choice, ct, refresh)
@@ -56,6 +57,21 @@ internal sealed class AixmlTools(LvaiConnection connection)
                                                           maxContentChars, timeoutSeconds, refresh,
                                                           roots: null, ct), choice);
     }
+
+    /// <summary>
+    /// A `.ctl` has no diagram to export: the convert answered an EMPTY document for one, which a
+    /// field build read as "the type is empty" (report 2026-11-28). Refused by name instead, with
+    /// the tool that does read a control's type.
+    /// </summary>
+    internal static string? CtlRefusal(string viPath) =>
+        string.Equals(Path.GetExtension(viPath), ".ctl", StringComparison.OrdinalIgnoreCase)
+            ? Json.Error("ctlNotConvertible",
+                "A .ctl is a control, not a VI: AIXML export answers an empty document for it. " +
+                "Read its type with lvai_describe_ctl (fields, enum items, array element types); " +
+                "to use it in AIXML, write the type literal and bind the instance afterwards " +
+                "(ctl= on a Control/Indicator, lvai_bind_typedef_constants for a constant).",
+                new { viPath })
+            : null;
 
     /// <summary>
     /// The body of <see cref="ConvertViToAixmlAsync"/>, with the installation roots left open.
@@ -752,13 +768,17 @@ internal sealed class AixmlTools(LvaiConnection connection)
         bool allowUnknownPropertyNames = false,
         [Description(AixmlBackend.ParameterDescription)] string? backend = null,
         CancellationToken ct = default,
-        [Description(AixmlComposer.SearchFoldersDescription)] string? searchFolders = null)
+        [Description(ComposerSearch.ProjectPathDescription)] string? projectPath = null,
+        [Description(ComposerSearch.SearchDirsDescription)] string? searchDirs = null)
     {
         // Resolved OUTSIDE the guard, so an answer the guard writes - LabVIEW not
         // reachable, say - still names the backend it was trying.
         if (!AixmlBackend.TryResolve(backend, "lvai_convert_aixml_to_vi", out var choice, out var badBackend))
             return AixmlBackend.Refusal(badBackend);
-        if (AixmlComposer.UseSearchFolders(searchFolders) is { } badFolders) return badFolders;
+        var (folders, searchProblem) = ComposerSearch.Resolve(projectPath, searchDirs);
+        if (searchProblem is not null)
+            return Json.Error("badArguments", searchProblem, new { projectPath, searchDirs, nothingWritten = true });
+        using var search = ComposerSearch.Use(folders, projectPath);
         return WithBackend(await Rpc.GuardAsync(async () =>
         {
             // BEFORE THE RPC, because after it there may be no LabVIEW left to answer: the preCheck
@@ -774,8 +794,15 @@ internal sealed class AixmlTools(LvaiConnection connection)
                                   new { viPath = Path.GetFullPath(viPath) });
 
             if (choice.Name == AixmlBackend.PyLabview)
+            {
+                // only for the CLIENT's own convert: the server's tools that convert onto an
+                // existing VI do it inside their own close-and-reopen sequence (StaleInMemoryGuard)
+                if (AixmlBackend.ClientTool.Value == "lvai_convert_aixml_to_vi" &&
+                    await new StaleInMemoryGuard(connection).RefusalAsync([viPath], timeoutSeconds, ct) is { } stale)
+                    return stale;
                 return await ConvertWithComposerAsync(aiXmlFilePath, viPath, openVI, timeoutSeconds,
                                                       checkExecutable, choice, ct);
+            }
 
             var existedBefore = File.Exists(viPath);
 
@@ -937,9 +964,6 @@ internal sealed class AixmlTools(LvaiConnection connection)
         foreach (var (key, value) in facts) o[key] = value;
         if (result.Report.Length > 0)
             o["composerReport"] = new JsonArray([.. result.Report.Select(r => (JsonNode)r)]);
-        // a VI written over a path a library or class lists, kept its member (AixmlComposer.QualifyForOwner)
-        if (result.Report.FirstOrDefault(r => r.Contains(" is listed by ", StringComparison.Ordinal)) is { } member)
-            o["libraryMember"] = member;
         if (result.Warning is { } warning) o["versionWarning"] = warning;
         o["elapsedMs"] = result.ElapsedMs;
         return o.ToJsonString(Indented);
@@ -1046,6 +1070,10 @@ internal sealed class AixmlTools(LvaiConnection connection)
                                                       SearchFolders(aixmlPath, viPath), timeoutSeconds, ct,
                                                       sourcePath: aixmlPath);
 
+        // A CLASS METHOD COMPOSED AS ITS MEMBER (`X.lvclass\3AM.vi`) is listed in that class BEFORE
+        // LabVIEW reads it - otherwise it loads as "the library does not claim to own this VI"
+        var classListing = result.Written ? ClassMemberListing.Ensure(viPath) : null;
+
         // EXECUTABILITY NEEDS LabVIEW, and today the only road to it is NI's service. So it is
         // attempted, and when it cannot be read the answer says why instead of guessing: the
         // composer wrote a file, which is not the same as a working VI.
@@ -1100,6 +1128,7 @@ internal sealed class AixmlTools(LvaiConnection connection)
              ("viPath", JsonValue.Create(Path.GetFullPath(viPath))),
              ("viExisted", JsonValue.Create(existedBefore)),
              ("libraryMembership", membership.Fact()),
+             ("classMembership", classListing?.Fact()),
              ("viExistsNow", JsonValue.Create(File.Exists(viPath))),
              ("viBytes", JsonValue.Create(File.Exists(viPath) ? new FileInfo(viPath).Length : 0)),
              ("sourceOnly", result.Written ? JsonValue.Create(!compiled) : null),
@@ -1119,13 +1148,12 @@ internal sealed class AixmlTools(LvaiConnection connection)
                      "source (its WARNING lines in `composerReport`), never a primitive's wiring; " +
                      "`errors` holds the lines LabVIEW's Error List " +
                      "shows for it, each with its explanation" + (errors is null
-                         ? " - not read this time, so compare with the grpc backend, whose " +
-                           "validation names the node."
+                         ? " - not read this time: ask lvai_exec_state for them."
                          : "."))
                  : unopenable
                      ? JsonValue.Create("The VI was WRITTEN and LabVIEW could NOT OPEN it - " +
                          openError + ". A file LabVIEW refuses to load is broken, not unmeasured; " +
-                         "convert the same document with backend grpc to compare.")
+                         "report it with LabVIEW's message.")
                      : null),
              ("openVINote", openVI
                  ? JsonValue.Create("Not opened: the pylabview backend writes the file and has no " +

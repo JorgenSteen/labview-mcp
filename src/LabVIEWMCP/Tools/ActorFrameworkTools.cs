@@ -49,23 +49,32 @@ internal sealed class ActorFrameworkTools(LvaiConnection connection)
     private const int MaxAncestorWalk = 16;
 
     [McpServerTool(Name = "lvai_create_message_class", Destructive = true, OpenWorld = true,
-        Title = "Create an Actor Framework message class for one actor method")]
+        Title = "Create an Actor Framework message class for one actor or interface method")]
     [Description("""
-        AF: create an Actor Framework MESSAGE class for one public actor method - the class, one
-        private data field per method parameter, the `Do.vi` override calling the method and
-        `Send <Method>.vi`. MUTATING. Drives NI's Message Maker; never author Do.vi yourself (a
-        generated override is always eBad).
-        Needs a project OPEN and ACTIVE (Error 1055 otherwise; pass projectPath to open it). The
-        actor must descend from Actor.lvclass. Put the actor in its LIBRARY FIRST - order: class,
+        AF: create an Actor Framework MESSAGE class for one public method of an actor OR OF AN
+        INTERFACE - the class, one private data field per method parameter, the `Do.vi` override
+        calling the method and `Send <Method>.vi`. MUTATING. Drives NI's Message Maker; never
+        author Do.vi yourself (a generated override is always eBad).
+        INTERFACE MESSAGE (how a nested actor reports to its caller without knowing its class):
+        pass the interface's .lvclass as actorClassPath; Do.vi casts the receiving actor to the
+        interface and calls the method (`targetIsInterface`).
+        Needs a project OPEN and ACTIVE (Error 1055 otherwise; pass projectPath to open it). A
+        class must descend from Actor.lvclass. Put the actor in its LIBRARY FIRST - order: class,
         methods, library, messages; an actor added to a .lvlib afterwards leaves every Do.vi eBad
         and the repair is rebuilding the messages.
         The class is saved at the end; `verify` (`fields`, `members`) is read from the saved file.
+        It is then LISTED in the project (`projectEntry`): the project is saved, closed for the
+        file edit and opened again ONLY if it was active before the call - a project this call
+        opened is left closed (`projectLeftClosed`). Not while agents share LabVIEW (`notListed`).
         """)]
     public async Task<string> CreateMessageClassAsync(
-        [Description(@"Absolute path to the actor's .lvclass - it must descend from Actor.lvclass")]
+        [Description("""
+            Absolute path to the actor's .lvclass (it must descend from Actor.lvclass), or to an
+            INTERFACE's .lvclass for an interface message.
+            """)]
         string actorClassPath,
         [Description("""
-            The actor method to call, e.g. "Increment". Must be a PUBLIC member beside the class on
+            The actor (or interface) method to call, e.g. "Increment". Must be a PUBLIC member beside the class on
             disk (`methodNotPublic` otherwise); its non-class, non-error inputs become the payload.
             """)]
         string actorMethodName,
@@ -153,18 +162,37 @@ internal sealed class ActorFrameworkTools(LvaiConnection connection)
             // WALKING THE PARENT LINKS DOES TWO JOBS AT ONCE: it proves the class really is an
             // actor, and the Actor.lvclass it lands on names the installation - so the template and
             // the message parent come from the SAME LabVIEW as the actor rather than from a guess.
-            if (ActorInstallationRoot(actorFull) is not { } installRoot)
+            //
+            // AN INTERFACE IS A TARGET TOO, and has no Actor above it to walk to. Measured
+            // 2026-11-27 on LabVIEW 2026: the same Message Maker chain run on an interface and its
+            // dynamic method ends in a Do.vi that casts `Actor in` to the interface (the class
+            // constant on both To More Specific Class nodes) and calls the interface method, with
+            // Do.vi and the Send VI at execState 1 read cold. This check refused it as
+            // `notAnActor` until then, and a message for an interface method cost a donor actor
+            // class, a swap and a clean-up. Its installation is the LabVIEW in use.
+            var installRoot = ActorInstallationRoot(actorFull);
+            if (installRoot is null && actorInfo.IsInterface)
+                installRoot = LabViewRoots.InUse().FirstOrDefault(root =>
+                    File.Exists(Path.Combine(root, MessageRelative)));
+            if (installRoot is null && !actorInfo.IsInterface)
                 return Json.Error("notAnActor",
-                    $"'{actorInfo.ClassName}' does not descend from " +
+                    $"'{actorInfo.ClassName}' is neither an interface nor a descendant of " +
                     "Actor Framework.lvlib:Actor.lvclass, so a message for it would have nothing " +
                     "to deliver to. Create it with lvai_create_class and parentClassPath pointing " +
-                    "at vi.lib\\ActorFramework\\Actor\\Actor.lvclass first.",
+                    "at vi.lib\\ActorFramework\\Actor\\Actor.lvclass first - or build the message " +
+                    "for an interface the receiving actor implements.",
                     new JsonObject
                     {
                         ["classPath"] = actorFull,
                         ["ancestors"] = new JsonArray(
                             [.. actorInfo.Ancestors.Select(a => (JsonNode)a!)]),
                     });
+            if (installRoot is null && !(templatePath is { Length: > 0 } && parentClassPath is { Length: > 0 }))
+                return Json.Error("actorFrameworkNotFound",
+                    "No LabVIEW installation with vi.lib\\ActorFramework\\Message\\Message.lvclass was " +
+                    "found for this interface message (an interface has no Actor ancestor that names " +
+                    "one). Start LabVIEW, or pass templatePath and parentClassPath.",
+                    new { classPath = actorFull });
 
             var name = className is { Length: > 0 } ? className : $"{methodBase} Msg";
             var destination = Path.GetFullPath(directory is { Length: > 0 }
@@ -180,13 +208,13 @@ internal sealed class ActorFrameworkTools(LvaiConnection connection)
                     new { newClassPath });
 
             var template = templatePath is { Length: > 0 }
-                ? Path.GetFullPath(templatePath) : Path.Combine(installRoot, TemplateRelative);
+                ? Path.GetFullPath(templatePath) : Path.Combine(installRoot!, TemplateRelative);
             if (!File.Exists(template))
                 return Json.Error("templateMissing",
                     $"No message template at '{template}'.", new { templatePath = template });
 
             var parent = parentClassPath is { Length: > 0 }
-                ? Path.GetFullPath(parentClassPath) : Path.Combine(installRoot, MessageRelative);
+                ? Path.GetFullPath(parentClassPath) : Path.Combine(installRoot!, MessageRelative);
             if (!File.Exists(parent))
                 return Json.Error("messageParentMissing",
                     $"No Message.lvclass at '{parent}'.", new { parentClassPath = parent });
@@ -211,6 +239,21 @@ internal sealed class ActorFrameworkTools(LvaiConnection connection)
                 timeoutSeconds, ct);
             if (failure is not null) return failure;
             helperVi = builtVi;
+
+            // WAS THE PROJECT ALREADY ACTIVE? Only then is it opened again after the entry is
+            // written. An AF build (request of 2026-11-28, point 1) found the project left open
+            // after a call that had opened it itself - and the next class tool, which needs it
+            // closed, had to close it first.
+            var wasActive = false;
+            if (projectPath is { Length: > 0 })
+            {
+                var (activeBefore, _, activePathBefore) = await new ActionTools(connection)
+                    .ProjectIsActiveAsync(timeoutSeconds, ct, BackendRoute.Current);
+                wasActive = activeBefore == true && activePathBefore is { Length: > 0 }
+                            && string.Equals(Path.GetFullPath(activePathBefore), Path.GetFullPath(projectPath),
+                                             StringComparison.OrdinalIgnoreCase);
+            }
+            else wasActive = true;   // no projectPath: the caller's active project is used and kept
 
             if (projectPath is { Length: > 0 })
             {
@@ -283,6 +326,30 @@ internal sealed class ActorFrameworkTools(LvaiConnection connection)
                 verify["members"] = new JsonArray(
                     [.. info.Members.Select(m => (JsonNode)m.Name!)]);
                 verify["inheritsFrom"] = info.BaseClass?.Name;
+
+                // BOTH MEMBERS MUST BE LISTED. Measured 2026-11-27: one run answered 0 at every
+                // stage and saved a class that still listed the template's `Send Template.vi`
+                // beside a `Send <Method>.vi` on disk - Do.vi and the Send VI eBad, and this
+                // answer would have said ok (the next run in the same session was sound; the
+                // cause is open). So membership gates `ok`.
+                var sendName = Scalar(values, "new send method") is { Length: > 0 } send
+                    ? Path.GetFileName(send) : $"Send {methodBase}.vi";
+                var expected = new[] { "Do.vi", sendName };
+                var unlisted = expected.Where(e => !info.Members.Any(m =>
+                    string.Equals(m.Name, e, StringComparison.OrdinalIgnoreCase))).ToList();
+                verify["membersMissing"] = new JsonArray([.. unlisted.Select(u => (JsonNode)u)]);
+                if (unlisted.Count > 0) verified = false;
+
+                // THE PARENT MUST BE A LINK, NOT THE GENEOLOGY. Reported 2026-11-27 (server 3.2.9,
+                // LabVIEW 2026 64-bit): an interface message saved with no `Parent Libraries` item,
+                // `inheritsFrom` still read `Message.lvclass` off the decoded Geneology, and the Send
+                // VI was eBad ("Wire: Class conflict") - the class derived from LabVIEW Object.
+                // `inheritsFrom` falls back to the Geneology by design, so the gate reads the
+                // links themselves.
+                var linked = LinksParent(info, parent);
+                verify["parentLinked"] = linked;
+                verify["parentLinks"] = new JsonArray([.. info.ParentLinks.Select(p => (JsonNode)p.Name)]);
+                if (!linked) verified = false;
                 verify["privateDataBytes"] = info.PrivateDataBytes;
 
                 // THE PAYLOAD FIELD IS THE CHECK THAT MATTERS. Its absence is exactly what the
@@ -310,6 +377,7 @@ internal sealed class ActorFrameworkTools(LvaiConnection connection)
             var sendPath = Scalar(values, "new send method");
             var doPath = Path.Combine(destination, "Do.vi");
             JsonObject? compiled = null;
+            string? closedForStrip = null;
             if (verified)
             {
                 var carrying = new[] { doPath, sendPath }
@@ -322,6 +390,7 @@ internal sealed class ActorFrameworkTools(LvaiConnection connection)
                         projectPath: projectPath is { Length: > 0 } ? Path.GetFullPath(projectPath) : null,
                         timeoutSeconds: timeoutSeconds, ct: ct, backend: BackendRoute.Current);
                     steps.Add(new JsonObject { ["step"] = "closeProjectForStrip", ["answer"] = Read(closed) });
+                    closedForStrip = (Read(closed) as JsonObject)?["projectSweep"]?["projectPath"]?.GetValue<string>();
                     var stripped = new JsonArray();
                     var left = new JsonArray();
                     foreach (var vi in carrying)
@@ -337,32 +406,131 @@ internal sealed class ActorFrameworkTools(LvaiConnection connection)
                 }
             }
 
+            var projectEntry = verified
+                ? await ListInProjectAsync(projectPath is { Length: > 0 } ? projectPath : closedForStrip,
+                                           newClassPath, name, steps, timeoutSeconds, ct, reopen: wasActive)
+                : null;
+
+            // EVERY FILE-LEVEL CHECK WAS GREEN for the 3.2.9 report's class whose Send VI was eBad,
+            // so `ok` also asks LabVIEW whether both members compile.
+            JsonObject? execState = null;
+            if (verified)
+            {
+                var headless = new DqmhHeadless(connection);
+                var doState = await headless.ExecStateAsync(doPath, timeoutSeconds, ct);
+                int? sendState = sendPath is { Length: > 0 }
+                    ? await headless.ExecStateAsync(sendPath, timeoutSeconds, ct) : null;
+                execState = new JsonObject { ["Do.vi"] = doState, [Path.GetFileName(sendPath ?? "Send")] = sendState };
+                if (doState != 1 || sendState != 1) verified = false;
+            }
+
             return Json.Document(new JsonObject
             {
                 ["ok"] = verified,
+                ["projectEntry"] = projectEntry,
+                ["execState"] = execState,
                 ["compiledCode"] = compiled,
                 ["classPath"] = newClassPath,
                 ["sendMethodPath"] = sendPath,
                 ["doMethodPath"] = doPath,
                 ["payloadControlCount"] = Scalar(values, "payload control count"),
                 ["actorClassPath"] = actorFull,
+                ["targetIsInterface"] = actorInfo.IsInterface,
                 ["actorMethodPath"] = methodPath,
                 ["templatePath"] = template,
                 ["parentClassPath"] = parent,
                 ["helperViPath"] = helperVi,
                 ["helperAixmlPath"] = Path.GetFullPath(aixml),
                 ["helperGenerated"] = helperGenerated,
-                ["verify"] = verified ? verify : null,
+                ["verify"] = File.Exists(newClassPath) ? verify : null,
                 ["steps"] = steps,
                 ["note"] = verified
                     ? "Created and verified from the class file. The class is SAVED, so it survives " +
                       "the next project close - a run that saved only the VIs was measured leaving " +
-                      "both eBad afterwards. Check the two VIs with lvai_exec_state: every " +
-                      "file-level check here is green for a class whose members do not compile."
-                    : "Every stage reported 0 but no .lvclass is at the expected path, so nothing " +
-                      "can be verified. Treat this as a failure.",
+                      "both eBad afterwards. Its parent link, its members and `execState` 1 of " +
+                      "Do.vi and the Send VI (read with the project open) gate `ok`."
+                    : File.Exists(newClassPath)
+                        ? "Every stage reported 0 but the class is not usable: the saved class does not " +
+                          "list both Do.vi and the Send VI (`verify.membersMissing`), has no parent link " +
+                          "to Message.lvclass (`verify.parentLinked`), a VI kept compiled code, or a " +
+                          "member does not compile (`execState`). Delete its folder with the project " +
+                          "CLOSED and call again."
+                        : "Every stage reported 0 but no .lvclass is at the expected path, so nothing " +
+                          "can be verified. Treat this as a failure.",
             });
         }));
+
+    /// <summary>
+    /// List the new class in its project - a FILE edit, so LabVIEW must not hold the project: the
+    /// active one (projectPath, else whichever the Message Maker ran in) is saved and closed, the
+    /// entry written, and the project opened again, so the next call finds it active as before.
+    /// Until 2026-11-27 the class was never listed (docs/labview-actor-framework.md section 7), and a
+    /// later tool's close then also saved LabVIEW's copy over entries other tools had written.
+    /// While agents share LabVIEW nothing is closed and the answer says the entry is missing.
+    /// </summary>
+    private async Task<JsonObject> ListInProjectAsync(string? projectPath, string classPath, string className,
+                                                      JsonArray steps, int timeoutSeconds, CancellationToken ct,
+                                                      bool reopen = true)
+    {
+        var actions = new ActionTools(connection);
+        var (active, _, activePath) = await actions.ProjectIsActiveAsync(timeoutSeconds, ct, BackendRoute.Current);
+        var target = projectPath is { Length: > 0 } ? Path.GetFullPath(projectPath)
+            : active == true ? activePath : null;
+        if (target is not { Length: > 0 } || !File.Exists(target))
+            return new JsonObject
+            {
+                ["action"] = "noProject",
+                ["note"] = "No project to list the class in: none was passed and none is active.",
+            };
+
+        var held = active == true && activePath is { Length: > 0 }
+                   && string.Equals(Path.GetFullPath(activePath), target, StringComparison.OrdinalIgnoreCase);
+        if (held)
+        {
+            if (ParallelCalls.Shared.ProjectChangeRefusalFromInside() is { } parallel)
+                return new JsonObject
+                {
+                    ["action"] = "notListed",
+                    ["projectPath"] = target,
+                    ["note"] = "NOT LISTED: the project was not closed for the entry, because " + parallel +
+                               " List the class with lvai_add_vis_to_project once the agents are done.",
+                };
+            var closed = await new CloseTools(connection).CloseActiveProjectAsync(
+                projectPath: target, timeoutSeconds: timeoutSeconds, ct: ct, backend: BackendRoute.Current);
+            steps.Add(new JsonObject { ["step"] = "closeProjectForEntry", ["answer"] = Read(closed) });
+            if (!ClassTools.ScratchCloseSucceeded(closed))
+                return new JsonObject
+                {
+                    ["action"] = "notListed",
+                    ["projectPath"] = target,
+                    ["note"] = "NOT LISTED: the project could not be closed, and an entry written under " +
+                               "a project LabVIEW holds is undone by its next save. Read `steps`.",
+                };
+        }
+
+        var entry = ClassTools.AddClassToProject(target, classPath, className, []);
+        if (held && !reopen)
+            entry["projectLeftClosed"] = "the project was not active before this call, so it is left closed - " +
+                                         "as it was; open it with lvai_open_file when you need it";
+        if (held && reopen)
+        {
+            var reopened = await actions.OpenFileAsync(viPath: null, viName: null, projectPath: target,
+                projectName: Path.GetFileName(target), checkActive: true, timeoutSeconds, ct: ct);
+            steps.Add(new JsonObject { ["step"] = "reopenProject", ["answer"] = Read(reopened) });
+            entry["projectReopened"] = (Read(reopened) as JsonObject)?["projectBecameActive"]?.DeepClone();
+        }
+        return entry;
+    }
+
+    /// <summary>
+    /// True when the class file links <paramref name="parentPath"/> as its parent CLASS through a
+    /// `Parent Libraries` item that opens to that file. The decoded Geneology does not count: it
+    /// named Message.lvclass in the 3.2.9 report's class that derived from LabVIEW Object.
+    /// </summary>
+    internal static bool LinksParent(LvClass.ClassInfo info, string parentPath) =>
+        info.ParentLinks.Any(p => p.Kind == LvClass.ParentLink.Class && p.ResolvedPath is { } resolved
+            && string.Equals(Path.GetFullPath(resolved), Path.GetFullPath(parentPath),
+                             StringComparison.OrdinalIgnoreCase));
 
     /// <summary>The helper's stages, in the order its diagram runs them.</summary>
     private static readonly (string Indicator, string Label)[] Stages =

@@ -33,6 +33,13 @@ open, our own file edits need it closed:
 
 The icon stays a separate call, `lvai_set_owner_icon` with the project closed (`class-icons.md`).
 
+**A typedef `.ctl` is an item of type `VI`**, derived from the extension like `.vi` (since
+2026-11-30). Until then `lvai_create_library` with `Mode.ctl` and `Sample.ctl` in `itemsJson`
+created the library and answered `ok: false`, `typeNotDerivable`, with no member added; the same
+items through `lvai_add_to_library` with `"type":"VI"` were added, the `.lvlib` read
+`<Item Name="Mode.ctl" Type="VI" .../>`, and `Sample.ctl`'s nested Mode element relinked to
+`Shared.lvlib:Mode.ctl` (the week test, `C:	emp\LVMCP_Wochentest_2026-11-30`).
+
 ## 2. `lvai_add_vis_to_project targetLevel=true`
 
 Without it every VI goes into a folder, deliberately: an entry at target level is also what
@@ -119,15 +126,17 @@ came out LOOSE when its AIXML `_name` was bare: the composer writes the membersh
 `LIBN`) only for a qualified name, `Lib.lvlib:VI.vi`. The library still listed the file, and a
 field project's callers of a private member broke on every regeneration.
 
-On the pylabview backend the composer now looks for the owner first
-(`AixmlComposer.QualifyForOwner`): exactly one `.lvlib`/`.lvclass` in the VI's folder or up to
-`ProjectMembership.LevelsUp` above that LISTS the target path. If there is one and the `_name` is
-bare, the document is composed from a copy whose `_name` carries the owner's qualified name (a class
-inside a library: `Lib.lvlib:Class.lvclass`, from `NI.Lib.ContainingLib`). The answer says so in
-`libraryMember` (and `composerReport`). A qualified `_name` is left alone; two owners listing one
-path are reported, never guessed. Pinned by composing a real document beside the housekeeping
-fixture's `Weather Monitor Views.lvlib` and reading the file's `LIBN`, with the same document
-composed loose as the control.
+Since the upstream merge of 2026-12-02 this is upstream's `LibraryMembership` (#145): before a VI
+is composed onto an EXISTING file, the owners that file's own `LIBN` block names qualify a bare
+`_name` (in a copy of the document); a name qualified with DIFFERENT owners is refused; a class
+member is left to the class tools. The answer says so in `libraryMembership`.
+
+Until that merge the fork did it in the composer (`AixmlComposer.QualifyForOwner`, 2026-11-14):
+exactly one `.lvlib`/`.lvclass` in the VI's folder or above that LISTED the target path qualified a
+bare name, answered as `libraryMember`. It was dropped for upstream's, which reads the file rather
+than the owners' listings. What it covered beyond upstream's: a VI NOT YET ON DISK at a path a
+library already lists - that one is now composed loose. In this repository's flow the library is
+made after its VIs exist, so the case does not arise there.
 
 NI's gRPC converter is unchanged: it writes no membership for a bare name.
 
@@ -224,11 +233,77 @@ also sets no Mods bit, so the caller is saved because it is LISTED, not because 
 (`lvai_save_modified_vis` saves every listed path).
 
 **What the tool does now** (`relinkCallers`, default true): before the first `AddItem` it scans
-every `.vi`/`.vim` under the project folder for link records naming an item's file name - for a
-class item also each member VI's - leaving out the items and the class's own members
-(`LibraryTools.OutsideCallers`, the `ViFile.Links` heuristic `lvai_add_to_class` uses). It opens
-each through the active project, adds, and saves them; the answer's `callers` lists `found`,
-`saved` and `notSaved`. A caller that does not open stops the call before anything is added
-(`callerOpenFailed`); one that is not saved makes `ok` false. The scan is a heuristic: a same-named
-file elsewhere costs one load and one save, never a missed caller. A caller outside the project
-folder is not found.
+every `.vi`/`.vim` under the project folder, and every one the project lists elsewhere, for link
+records that POINT AT an item's path - for a class item also at each member VI's - leaving out the
+items and the class's own members (`LibraryTools.OutsideCallers` over `CallerScan`). The path is
+read from each link's `PTH0` record (`ViFile.LinkedPaths`): a relative path against the caller FILE
+treated as a directory, so the fixture's `B.vi` links `['', 'A.vi']` and `C.vi`
+`['', 'Cls', 'Touch.vi']`. A caller is then sorted three ways, and only the first is ever touched:
+
+| `callers.` | what it is | what happens |
+|---|---|---|
+| `found` | listed by the project (outside Dependencies and Build Specifications; members of its own libraries and classes count) | opened through the active project, relinked by the add, saved: `saved` / `notSaved` |
+| `notInProject` | calls an item, the project does not list it | reported, never opened or saved - it keeps the old link |
+| `protected` | calls an item and lies in `vi.lib`, `instr.lib`, `user.lib` or `LVAddons` | reported, never opened or saved |
+
+A caller that does not open stops the call before anything is added (`callerOpenFailed`); one that
+is not saved makes `ok` false. `listCallersOnly: true` (with `projectPath`) answers the three lists
+from the files and stops: nothing added, LabVIEW not touched.
+
+**Until 2026-11-28 the scan matched FILE NAMES** (`ViFile.Links`) over the whole folder tree, and
+this section said "a same-named file elsewhere costs one load and one save, never a missed caller".
+Issue #163 measured what that save is: a 51-VI driver whose API VIs carry the vendor driver's names
+(`Initialize.vi`), with the vendor's copy under the project folder. Adding 41 VIs ran 6 minutes,
+opening the vendor's VIs (and, through their links, the vendor's LVAddon) to SAVE them at the end -
+about 2 000 vendor VIs rewritten in LabVIEW 2026; LabVIEW was killed first. Reproduced from the
+fixture files as `ASameNamedVendorCopyIsNoCaller`: `A.vi` and `B.vi` copied into `Vendor\`, where
+`Vendor\B.vi` links its OWN `A.vi` - the name scan returned both `B.vi`s, the path scan only the
+project's.
+
+## 7. `lvai_remove_from_library` (taken from the JorgenSteen fork, measured here 2026-11-27)
+
+The opposite of `lvai_add_to_library`: each VI is disconnected through NI's `{LV.VI}`
+`DisconnectFromLibrary` and saved with the project open and active, then the project is closed and
+the VI's `<Item>` is taken out of the `.lvlib` file, because LabVIEW's own library save keeps
+listing a disconnected VI. The verdict comes from the files: `verify.stillClaimsLibrary` (the VI's
+own LIBN) and `verify.stillListed` (the `.lvlib`) must both be empty.
+
+Measured on LabVIEW 2026 (26.3.1, 32-bit), pylabview backend, on a copy of a three-member library
+(`Tank Main.vi` calling the private members `Scale Level.vi` and `Level Alarm.vi`):
+
+| removed | result |
+|---|---|
+| `Tank Main.vi`, which nothing calls | `ok` true in 3.6 s; both verify lists empty; the project closed with `projectRewrite.changed` false; no dialog |
+| `Level Alarm.vi`, which `Tank Main.vi` calls | the caller was left modified in memory and the helper's close raised the modal "Save changes before closing?" (`Tank Fill.lvlib:Tank Main.vi has unsaved changes`). The call waited 601 s behind it, `removed` was empty and the `.lvlib` unchanged. The dialog was answered by hand with Don't Save |
+
+So a VI that another file under the project's folder calls is refused from the files, before
+LabVIEW (`hasCallers`, each caller named, 0.1 s on the second case, nothing changed), unless the
+caller leaves in the same call. The fork's description said such a caller "relinks to it as a
+loose VI"; that was not what the second row showed. What it gives up: a called VI cannot be taken
+out alone, and the caller search is by file name (`InPlaceEditTools.Callers`), so a same-named VI
+elsewhere under the folder blocks too. Not measured: removing a caller and its callee in one call.
+
+**Added 2026-11-27 after the DosingLine run**, where the class agent took `Litres To Gallons.vi` out
+of `Dosing Line.lvlib` and was refused for `Format Flow.vi` (called by `Dosing Main.vi`):
+
+- `hasCallers` names each caller's library or class (`callerOwners`, from its LIBN) and lists the
+  callers in the SAME library (`callersInThisLibrary`): taking those out too changes the library's
+  own API, which is the user's decision. The agent had read the membership from the `.lvlib` itself.
+- `projectFolder` lists the removed VI in a project folder in the same call; it was listed at target
+  level and moved with a second `lvai_add_vis_to_project`.
+- A library FOLDER the removal leaves empty is removed with it (`emptyFoldersRemoved`, default on;
+  a folder empty before is kept). The library kept an empty `API` folder, and no tool could remove
+  one. The removal is a text edit of the `.lvlib` with the project closed, like the item's.
+- **A VI that calls PRIVATE members is refused** (`callsPrivateMembers`, the private callees named per
+  VI). Measured the same day on a copy of the project: `Dosing Main.vi`, which calls the three
+  private helpers, left the library with `ok` true and then read eBad - "This VI cannot access the
+  referenced item in private scope" for each helper. `hasCallers` looks at who calls the leaving VI;
+  this looks at what the leaving VI calls.
+- **A caller leaving WITH its callees is refused too** (`hasCallers` counts it since this day; the
+  text above said "unless the caller leaves in the same call" and "Not measured: removing a caller
+  and its callee in one call"). Measured on the copy, `Dosing Main.vi` with its three helpers:
+  caller first, every step answered ok and the caller read eBad - "Missing subVI
+  Dosing Line.lvlib:Scale Flow.vi", it kept the qualified names; callees first, the caller was
+  modified in memory and LabVIEW raised the modal "Save changes before closing?" (answered by
+  hand with Don't Save). No order is safe, so such a group stays in the library until a route
+  that relinks the caller is measured.

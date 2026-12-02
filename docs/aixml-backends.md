@@ -167,6 +167,21 @@ things went wrong, each handled now:
   (LabVIEW's own 2025 save of the crashing VI, the control), both linking `..\Sensor\Sensor.lvclass`.
   If the control aborts too, the composer's file is not what LabVIEW 2025 fails on.
 
+  **A class on the FRONT PANEL was left out of that layout until 2026-11-30 (issue #169).** The
+  older-layout branch of `write_class_links` returned after the `DyOM`s and the class constants'
+  `FPPI`s, before the front-panel links, so every class-typed control and indicator of a file for a
+  LabVIEW below 2026 was unlinked: composed into a project pinned to 25.0, `Box Pass.vi` (a `Box`
+  control into `Box.lvclass:Write Width.vi`, out to a `Box` indicator) was execState 0 with
+  "LabVIEW Object 'Box in': Refers to a missing LabVIEW class" for both terminals, and execState 1
+  composed unpinned. LabVIEW 2026's `Save for Previous` to 25.0 of the unpinned file writes ONE
+  `FPPI` in LIfp/FPHP per class, its cache list the `udClassDDO` objects (`0x1068`, `0x109A`, the
+  same as in the 2026 file), and **no `DDPI`** - the 2026 file has both. That is what the branch
+  writes since; the pinned VI then composed as a 25.0 file with execState 1 in LabVIEW 2026
+  (`ComposerFrontPanelClassOlderTests`). LabVIEW's save also wrote `APILinkLibVersion` 1.0.0.0
+  where the class is 1.0.0.1; the composer keeps the class's version, as for the `DyOM`s, which
+  loaded that way before. Not measured: a `TCPI` (a class flowing into a STATIC call declared with
+  an ancestor), which the older branch still does not write, and a load in LabVIEW 2025 itself.
+
   **The user's third test answered that, and moved the question from the FILE to the RENDER.**
   In LabVIEW 2025 both files load (`execState 1`), show their diagram in the IDE and print as
   HTML from the IDE's own File - Print - and the server's render of the composed one still
@@ -376,14 +391,30 @@ Now:
   running LabVIEWs from the process table and whether ActiveX may attach (`LabViewCom.NotReady`,
   no COM call, so the tool still needs no LabVIEW) - and `labviewHealth`, matched to the NEWEST
   running LabVIEW (the one ActiveX attaches to) where `lvai_status` matches it by the gRPC port's
-  owner. `grpcService` probes NI's service with a 3 s budget as a SIDE fact: `reachable`, or
-  `why` with the per-port status codes of the discovery failure (Unavailable = not started yet,
-  DeadlineExceeded = busy or hung). It never fails the answer.
+  owner. `grpcService` is `probed: false`: NI's service is NOT asked (see below).
 - `lvai_status` with the service down answers `ok: false` with its old `errorKind` and the same
   service-independent fields and `labviewHealth`.
 - The agents start with `pylv_status`, then `lvai_ensure_labview` (ready = answers over ActiveX on
   pylabview); `lvai_status` only where the backend in force is `grpc`. A `composerRefused` call is
-  repeated on `grpc` only while `grpcService.reachable` is true.
+  reported with its `UNSUPPORTED` line and the step stops there. Until 2026-11-27 the agents
+  repeated it once with `backend: "grpc"`, and the tools' own messages advised generating the
+  same document on grpc; both were taken out on the user's decision that NI's service is used
+  only when the user asks for it.
+
+**On pylabview no TCP port is searched (2026-11-26, issue #157).** Until then `pylv_status` asked
+NI's service as a side fact (`grpcService.reachable`, 3 s budget). Finding the service's ephemeral
+port means sending a gRPC call to EVERY TCP listener LabVIEW.exe owns, in ascending port order
+(`PortDiscovery`), and those listeners are not all NI's: NI GOOP Development Suite keeps an HTTP
+listener inside LabVIEW on port 58693 (`resource\Framework\Providers\Open_GDS\SubVIs\
+GOOP_TcpIpListener.vi`) that opens its UML Modeller on a JSON request (`action` `OpenUMLEditor` or
+`OpenFile`). A user reported the Modeller popping up while the MCP worked, in LabVIEW 2026 with
+a GDS error dialog (Error 1 in `Write to Text File` in `UMLEditor Main.vi`). Measured here: with
+NI's service on 60074, 58693 was probed before it on every `pylv_status`. An HTTP/2 preface sent to
+58693 by hand was dropped by GOOP and opened nothing, and a DQMH build with a window and
+connection watcher running showed no Modeller - so the probe is not shown to be the trigger. It
+was removed anyway, because on pylabview it buys nothing. The gRPC tools still search when a call
+asks for `backend: "grpc"`; pin the port with `--port`/`LABVIEW_GRPC_PORT` to skip the search.
+ActiveX opens no TCP connection at all: it is COM to LabVIEW's registered server.
 
 Before either backend: `lvai_check_aixml`'s pre-checks, and the refusal of a property name with its
 category dropped (`propertyNameWouldCrashLabview`) — that document is wrong whichever converter
@@ -470,6 +501,24 @@ the path's text as LabVIEW XML). Both answers still said `ok: true`. Measured on
 | composer | `LABVIEWMCP_AIXML_COMPOSER`, else `scripts\aixml-pylabview` of a checkout above the exe (read live, so a Python edit needs no rebuild), else `scripts\aixml-pylabview` beside the exe |
 | parts | `LABVIEWMCP_AIXML_PARTS`, else `<composer>\parts` (what ships), else `aixml-parts` in the cache directory |
 | a `Call` target's installation | `LABVIEW_ROOT`, else the newest `LabVIEW 20*` with a `LabVIEW.exe`; then `%ProgramFiles%\NI\LVAddons` - per add-on ONE version folder (below) |
+
+**OFF WINDOWS, `lvheap.py` STARTS pylabview WITH THE COMPOSER'S OWN INTERPRETER** (issue #166,
+taken from a contributor's fork 2026-11-30). Until then it ran the bundle's `python.exe` - which a
+checkout carries on every platform, so macOS answered `PermissionError` - else `cmd /c`, and a
+timeout called `taskkill`. Off Windows it now runs `readRSRC.py` with `sys.executable`, puts the
+bundle's `app` folder on `PYTHONPATH` (the bundle's `python314._pth` does that only for its own
+interpreter) and ends a timed-out child with `kill()`; on Windows argv, environment and
+`taskkill /F /T` are unchanged (`test_lvheap_launch.py`). The contributor's measurement, NOT
+repeated here (no Mac): LabVIEW 2026 Q3 Community for macOS (26.3.1, Apple Silicon), Python 3.12
+with Pillow, `LABVIEW_ROOT` set by hand - `aixml2vi.py` composed VIs with Sound Input/Output,
+Butterworth Filter, a While Loop and a For Loop with a shift register, `vi2aixml.py` read them
+back, LabVIEW loaded them at Execution State 1 and they ran; the parts harvested on Windows were
+used as they are. Still Windows-only: `resolve.py`'s search for an installation (so
+`LABVIEW_ROOT`), and everything over ActiveX - running and checking a VI. Seen there, not
+investigated: `{LV.VI} Get Errors` empty for a broken VI while the Error List showed the error;
+`Save.For Previous` answering error 0 without writing the file once, a second call wrote it; a VI
+with Array Size beside Replace Array Subset or Initialize Array, the index from To Long Integer,
+sometimes broken ("source long, sink 1D array of long"), not every time.
 
 **ONE VERSION PER ADD-ON, as LabVIEW loads them - since 2026-10-26 (issue #99).** The resolver
 searched every `<addon>\<version>` folder until then, so `lvai\1`, `lvai\26.1` and `lvai\26.3` were
@@ -2712,13 +2761,14 @@ three levels up; the handler sits four below its `.lvproj`. The workaround was t
   encoded link holds a PTH0 path ref of type 1, relative to the class file treated as a directory,
   each empty component one level up. Decoded on that file: three empty components, then
   `hal-framework-60298070\Driver Classes\Instrument\Parent\Instrument.lvclass`, where the file is.
-- `searchFolders` (one per line) on `lvai_generate_vi`, `lvai_generate_vis` and
-  `lvai_convert_aixml_to_vi` adds folders searched like the VI's own, for project-local code a
-  project does not list; pylabview only.
+- `searchDirs` and `projectPath` on `lvai_generate_vi`, `lvai_generate_vis` and
+  `lvai_convert_aixml_to_vi` add folders searched like the VI's own, for project-local code that
+  is not near the VI; pylabview only (`ComposerSearch`, upstream #165; it replaced the fork's
+  `searchFolders`, which took one folder per line, at the 2026-12-02 merge).
 
 **Measured** on copies of the user's two repositories, the handler converted at its real depth:
 the installed build refused "Call 112: no Multiplexer.lvclass", the fixed one wrote the VI with
-both calls resolved, no `searchFolders` given. `PylabviewProjectOwnersTests` pins the same with the
+both calls resolved, no `searchDirs` given. `PylabviewProjectOwnersTests` pins the same with the
 repository's own class fixtures (and a link-info-only variant, which fails with the fallback off).
 
 ## A cloned input lay on the one before it (fixed 2026-11-04)
@@ -4246,3 +4296,133 @@ A composed caller of a class method then made LabVIEW warn *"How could we have r
 than the size of the thrall map?"* (TDFunction.cpp). The slot's content now travels as
 `ref.ThrallSources` and is written back onto the slot (`REF_CONTENT`); the warning is gone.
 Changing lvheap invalidates every cached reader export (`staleRemoved` 976 at the next start).
+
+## The Shared Variable API: Open, Read, Write, Close Variable Connection (2026-11-29)
+
+**Symptom** (an Actor Framework build, request of 2026-11-28, point 6): `Open Variable Connection`
+and `Read Variable` were refused - NI's generator answers `Unsupported node type`, the composer
+"not a primitive this prototype knows" - and the team wrapped all Shared Variable I/O in VIs that
+had to be edited in the IDE.
+
+**What the nodes are.** Not `prim` objects: Open and Read are `sharedVariableDynamicOpen` and
+`sharedVariableDynamicRead` in the diagram heap, with `SharedVariableDynamicResID` 5CE3 (23779) and
+5CE5 (23781) and a hex `terminal_ID` per terminal - the shape the Network Streams' nodes have (issue
+#96). Write is `sharedVariableDynamicWrite` 5CE6 (23782), Close an ordinary prim 23783. The IDs
+are the palette's (`menus\Categories\Data Communication\sharedvariable.mnu`).
+
+**Parts.** Open, Read and Close were cut from NI's
+`examples\Data Communication\Shared Variable\Shared Variable Client - Variable API.vi`
+(`harvest_parts.py`); a Write part was in `parts\` already (`utf_set_shared_variable_value.vi`).
+`sharedVariableDynamicOpen` joined `PRIM_CLASSES`, which both the composer and the reader use.
+
+**Terminal names, from LabVIEW, not guessed:** a VI Server probe read `{LV.Node}` `Terminals[]`
+`Name` of each node in order, and that order is the heap's `termList` (checked on Close, whose
+learned names were known):
+
+| node | 11 | 3 | 8 | out | more |
+|---|---|---|---|---|---|
+| `Open Variable Connection` | `shared variable refnum in` (the URL string) | `shared variable refnum out` | `error in (no error)` | `error out` | 10 `data type`, 6 `access` |
+| `Read Variable` | `shared variable refnum in` | `shared variable refnum out` | `error in (no error)` | `error out` | 2 `data out`, 1 `timestamp` |
+| `Write Variable` | `shared variable refnum in` | `shared variable refnum out` | `error in (no error)` | `error out` | 10 `data in` |
+| `Close Variable Connection` | `shared variable refnum in` | - | `error in (no error)` | `error out` | - |
+
+**Read Variable's learned rows had slots 2 and 3 the wrong way round**, so the reader wired NI's
+example's `Monitor Value 1` indicator to the REFNUM output; corrected in
+`terminal-names-learned.tsv`, the export now reads `data out` there.
+
+**Measured** on LabVIEW 2026 with the NI Variable Engine running and the example's `Server
+Variables.lvlib` deployed: a composed VI - Open (URL
+`ni.var.psp://localhost/Server Variables/Monitor Value 1`, `data type` a double constant), Write,
+Read, Close - is executable and ran: the first run wrote 42.5 and read the old value (warning
+-1950679034, status false), the next run read 42.5. With an `int32` `data type`, `data in` and
+indicator the same VI read -7 (the previous -7.25, converted) and then 7 - the data type follows the
+`data type` input, not the double of the part. `access` left unwired allowed the write. The reader
+reads all four nodes back with their wiring.
+
+NI's converter still refuses Open and Read (`Unsupported node type`), so these compose on the
+pylabview backend only - closed that way by the user's decision of 2026-11-29 (the request asked
+for both backends; gRPC is not invested in, and NI's refusal is in NI's code).
+
+## VISA serial and message-based properties from vi.lib (2026-11-28, issue #163)
+
+**Symptom** (issue #163, finding 4): an instrument driver's VI writing `Message Based
+Settings:Termination Character Enable` on `{Visa.Instr}` was refused by the composer - *"property
+'Message Based Settings:Termination Character Enable' of Visa.Instr is not in the harvested table -
+did you mean 'Message Based Settings:Termination Character'?"*. The reporter composed `Send End
+Enable` (same class and type) and renamed the item in the heap to code 1073676344, a patch every
+regeneration had to repeat.
+
+**Cause:** `parts/vi-server-props.json` is harvested from the VIs it was given, and the shipping
+examples never write that property. `vi.lib\Instr\_visa.llb\VISA Configure Serial Port (Instr).vi`
+does - a directory `.llb` in LabVIEW 2026, so the VI is an ordinary file.
+
+**Fix:** `harvest_parts.py --props` over that one VI added seven rows, all `Visa.Instr`, all write:
+`Message Based Settings:Termination Character Enable` (1073676344, `TermChar En`, Boolean - the code
+the reporter found, VI_ATTR_TERMCHAR_EN) and `Serial Settings:` `Serial Baud Rate` (1073676321),
+`Serial Data Bits` (1073676322), `Serial End Mode for Reads` (1073676467), `Serial Flow Control`
+(1073676325), `Serial Parity` and `Serial Stop Bits`. The harvest ran on a copy of `parts\`; only
+`vi-server-props.json` changed (56 added lines, nothing else rewritten).
+
+**Measured:** a probe writing `Termination Character Enable` and `Send End Enable` composed on
+`pylabview` (`wires routed: 5`), read back through `vi2aixml.py` with both field names intact, and
+loaded in LabVIEW 2026 at `ExecState 1` (over ActiveX). With the old table the same AIXML gave the
+refusal above. `property-export-names.json` was not touched: it is learned from NI's exports only.
+
+**The pre-check knew it last.** Generated in a test project the same day (`lvai_generate_vi`,
+`C:\temp\issue163-test`), the VI was `executable: true` and still carried the pre-check warning
+`propertyNameNotKnown` for `Termination Character Enable` - `AixmlCheck` read LabVIEW's catalogue and
+the names of working AIXML only (`ViServerVocabulary`). It now also reads the composer's
+`vi-server-props.json` (`props` and `methods`), with two limits: only classes OUTSIDE `{LV.*}` -
+the table keeps the HEAP's names there (`App.Version`, `OS.Version`), which NI's export never
+writes - and only classes that already had a list, so a class nothing judged before (a DAQmx tag)
+gets no new warnings. A misspelt VISA name is still warned (`ViServerNameCheckTests`).
+
+## Call targets farther than "near the caller": `projectPath` and `searchDirs` (2026-11-28, issue #163)
+
+**Symptom** (issue #163, finding 2): in a 51-VI driver build `lvai_generate_vis` refused 3 of 28
+VIs with *"Call 9003: '_Write Double.vi' is neither near the caller nor in the installation"*. The
+callee lay in `src\drv\Private\`, the callers in `src\drv\Public\Trigger\Analog Edge\` and deeper.
+`lvai_lunit_add_test_method` refused every method with *"no drv.lvlib in the installation or near
+the caller"*: the tests lived in `tests\drv\`, the library in `src\drv\` - loaded in LabVIEW and
+listed in the open project. The agent worked around it by running `aixml2vi.py --search` by hand
+(past the tool's pane, layout and tidy steps) and by a scratch folder of directory junctions.
+
+**Cause:** the composer resolves a Call by FILE (`resolve.py`): the caller's folder three levels
+down, its parent two, its grandparent one, the folder of the AIXML, the nearest `.lvproj` folder up
+to three levels above the VI, and the `--search` folders a server tool adds. A VI five levels below
+its project reaches none of the project's other branches, and the refusal said nothing about where
+it had looked.
+
+**Fix:**
+- `lvai_generate_vi`, `lvai_generate_vis`, `lvai_convert_aixml_to_vi` take `projectPath` and
+  `searchDirs` (`;`-separated); `lvai_lunit_add_test_method` searches its existing `projectPath`'s
+  folders and takes `searchDirs`. `projectPath` gives the folder of every file the project lists as
+  its own - members of its libraries and classes included, `Dependencies` and `Build
+  Specifications` and installation folders left out (`CallerScan.ProjectFiles`) - and the project's
+  own folder (`ComposerSearch`). A folder already reached by the walk of one at most three levels
+  above it is dropped, so a project of hundreds of folders costs a handful of walks. Nothing is
+  opened; a bad path is `badArguments` with nothing written.
+- The refusal now names its scope: *"... nor in the installation (searched: the caller's folder 3
+  levels down, its parent 2, its grandparent 1, and the same around every --search folder; pass the
+  tool projectPath or searchDirs)"*.
+
+The same limit came back from an Actor Framework build on 3.2.6 (request of 2026-11-28, point 12:
+"the pylabview composer cannot find a library outside the caller's folder tree"; those VIs went
+through NI's converter, whose element labels then had to be removed). It predates this fix; pass
+`projectPath`.
+
+**Measured** (`ComposerSearchTests`, the issue's layout rebuilt with a real VI as the callee): the
+bare-name call from `src\drv\Public\Trigger\Analog Edge\` and the `drv.lvlib:` call from
+`tests\drv\unit\trigger\` are refused without either parameter and composed with `projectPath` (the
+library one also with `searchDirs`).
+
+Live, over raw stdio against LabVIEW 2026 (`C:\temp\issue163-live`, `scripts/mcp_drive.py`): a
+caller in `src\drv\Public\Trigger\Analog Edge\` was refused with the scoped message and generated
+with `projectPath` (`executable: true`, a run returned Level 2.5); a test four levels down in
+`tests\drv\unit\trigger\edge\` calling `drv.lvlib:Read Value.vi` - the library made by
+`lvai_create_library` - was refused without, generated with `projectPath` and returned 7. **Two
+traps of the measurement itself:** the AIXML's folder is searched too, so an AIXML kept in
+`<project>\aixml\` reached `src\drv\` through its parent and hid the refusal; and a VI at most
+three levels below its `.lvproj` reaches the project folder already. Reproduce with the AIXML beside
+the VI and four or more levels down. `lvai_lunit_add_test_method` was not run live (its route is the
+same `ComposerSearch`).

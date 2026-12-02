@@ -65,6 +65,15 @@ internal static class AixmlComposer
         return new Setup(bundle, composer, parts);
     }
 
+    /// <summary>
+    /// The composer's parts folder alone, found as <see cref="Locate"/> finds it but without the
+    /// Python bundle - for a check that reads its tables with no LabVIEW and no Python (CI).
+    /// </summary>
+    internal static string? LocateParts() =>
+        ComposerCandidates().FirstOrDefault(IsComposer) is { } composer
+            ? PartsCandidates(composer).FirstOrDefault(IsParts)
+            : null;
+
     /// <summary>The backend picture for a status tool: the server default and whether pylabview can run.</summary>
     public static System.Text.Json.Nodes.JsonObject Describe()
     {
@@ -167,101 +176,14 @@ internal static class AixmlComposer
         var targetRelease = TargetRelease(inUse, parts);
         var (pinnedRelease, pinNote) = PinnedTarget(viPath, targetRelease ?? parts);
         if (pinnedRelease is { } pinned) targetRelease = pinned;
-        var member = QualifyForOwner(aixmlPath, viPath);
-        try
+        var result = await ComposeCoreAsync(setup, aixmlPath, viPath, searchFolders, targetRelease,
+                                            context, timeoutSeconds, ct, projectsOf: sourcePath ?? aixmlPath,
+                                            validate: validate);
+        return result with
         {
-            var result = await ComposeCoreAsync(setup, member.AixmlPath, viPath, searchFolders, targetRelease,
-                                                context, timeoutSeconds, ct, projectsOf: sourcePath ?? aixmlPath,
-                                                validate: validate);
-            return result with
-            {
-                Warning = Join(WarningForOlderLabView(inUse, parts), pinNote),
-                Report = [.. ContextReport(context), .. member.Report, .. result.Report],
-            };
-        }
-        finally
-        {
-            if (member.TempCopy is { } copy) try { File.Delete(copy); } catch (IOException) { }
-        }
-    }
-
-    /// <summary>What <see cref="QualifyForOwner"/> decided.</summary>
-    /// <param name="AixmlPath">The document to compose: the caller's, or the qualified copy.</param>
-    /// <param name="TempCopy">The qualified copy to delete afterwards, when one was written.</param>
-    internal sealed record MemberQualification(string AixmlPath, string? TempCopy, string[] Report);
-
-    /// <summary>
-    /// A VI written over a path a library or class LISTS stays its member. The composer writes the
-    /// membership (LIBN) only when the AIXML's `_name` is qualified - `Lib.lvlib:VI.vi` - and an
-    /// agent regenerating a member writes the bare name, so the regenerated VI came out LOOSE while
-    /// the .lvlib still listed it: a field project lost membership on every regeneration and broke
-    /// the callers of a private member (2026-11). So when exactly ONE owner in the VI's folder or
-    /// above lists the target (<see cref="IconOwners.OwnersListing"/>) and the `_name` is bare, the
-    /// document is composed from a copy whose `_name` carries that owner's qualified name. A name
-    /// already qualified is left alone; two owners listing one path is reported, never guessed.
-    /// </summary>
-    internal static MemberQualification QualifyForOwner(string aixmlPath, string viPath)
-    {
-        IReadOnlyList<string> owners;
-        try { owners = IconOwners.OwnersListing(viPath); }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { owners = []; }
-        if (owners.Count == 0) return new(aixmlPath, null, []);
-        if (owners.Count > 1)
-            return new(aixmlPath, null,
-                [$"NOTE: {Path.GetFileName(viPath)} is listed by more than one owner ({string.Join(", ", owners.Select(Path.GetFileName))}) - composed with the document's own _name"]);
-
-        string text;
-        byte[] bytes;
-        try { bytes = File.ReadAllBytes(aixmlPath); }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return new(aixmlPath, null, []); }
-        var bom = bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF;
-        text = new System.Text.UTF8Encoding(false).GetString(bytes, bom ? 3 : 0, bytes.Length - (bom ? 3 : 0));
-
-        var tag = System.Text.RegularExpressions.Regex.Match(text, @"<VI\b[^>]*>");
-        var name = tag.Success ? System.Text.RegularExpressions.Regex.Match(tag.Value, @"\b_name=""([^""]*)""") : null;
-        if (name is null || !name.Success) return new(aixmlPath, null, []);
-        var given = name.Groups[1].Value;
-        if (given.Contains(':') || given.Contains(@"\3A", StringComparison.OrdinalIgnoreCase))
-            return new(aixmlPath, null, []);
-
-        var qualifier = OwnerQualifier(owners[0]);
-        var qualified = qualifier.Replace(":", @"\3A") + @"\3A" + given;
-        var newTag = tag.Value[..name.Index] + $"_name=\"{qualified}\"" + tag.Value[(name.Index + name.Length)..];
-        var copy = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(aixmlPath))!,
-                                Path.GetFileNameWithoutExtension(aixmlPath) + ".member-qualified.xml");
-        try
-        {
-            var output = new System.Text.UTF8Encoding(bom).GetPreamble()
-                .Concat(new System.Text.UTF8Encoding(false).GetBytes(text[..tag.Index] + newTag + text[(tag.Index + tag.Length)..]))
-                .ToArray();
-            File.WriteAllBytes(copy, output);
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-        {
-            return new(aixmlPath, null,
-                [$"NOTE: {Path.GetFileName(viPath)} is listed by {Path.GetFileName(owners[0])}, but the qualified copy could not be written ({e.Message}) - composed as a loose VI"]);
-        }
-        return new(copy, copy,
-            [$"NOTE: {Path.GetFileName(viPath)} is listed by {Path.GetFileName(owners[0])} - composed as its member {qualifier}:{given.Replace(@"\3A", ":")} to keep the membership"]);
-    }
-
-    /// <summary>
-    /// An owner's qualified name: the file name, after its containing library when the file names
-    /// one (`NI.Lib.ContainingLib`, as a class inside a library carries it): `Lib.lvlib:Class.lvclass`.
-    /// </summary>
-    internal static string OwnerQualifier(string ownerPath)
-    {
-        var own = Path.GetFileName(ownerPath);
-        try
-        {
-            var containing = System.Xml.Linq.XDocument.Load(ownerPath).Root?
-                .Elements("Property").FirstOrDefault(p => (string?)p.Attribute("Name") == "NI.Lib.ContainingLib")?.Value;
-            return string.IsNullOrWhiteSpace(containing) ? own : containing.Trim() + ":" + own;
-        }
-        catch (Exception e) when (e is System.Xml.XmlException or IOException or UnauthorizedAccessException)
-        {
-            return own;
-        }
+            Warning = Join(WarningForOlderLabView(inUse, parts), pinNote),
+            Report = [.. ContextReport(context), .. result.Report],
+        };
     }
 
     /// <summary>
@@ -301,11 +223,17 @@ internal static class AixmlComposer
         var target = Path.GetFullPath(viPath);
         if (Path.GetDirectoryName(target) is { Length: > 0 } folder) Directory.CreateDirectory(folder);
 
-        var args = new List<string> { "--parts", setup.PartsDirectory };
+        // pylabview's rebuild inside the composer had a FIXED 120 s while the call had 180 s - a
+        // large cluster VI failed there (field report 2026-11-28). It gets the call's budget now,
+        // less a margin so its own kill and message come before ours.
+        var rebuildSeconds = Math.Max(30, timeoutSeconds - 10);
+        var args = new List<string> { "--parts", setup.PartsDirectory,
+            "--rebuild-timeout", rebuildSeconds.ToString(System.Globalization.CultureInfo.InvariantCulture) };
         args.AddRange(ContextArgs(context));
-        // the pane a NEW VI gets from that LabVIEW, as NI's converter gives it - not the
-        // skeleton's 4833 (2026-11-03); a pane the document names still wins in the composer
-        if (StationPaneDefault.ForNewVi(context) is { } pane)
+        // the pane a NEW VI gets: the tool's panePattern for this flow (DefaultPane, upstream #167),
+        // else that LabVIEW's own default as NI's converter gives it - not the skeleton's 4833
+        // (2026-11-03); a pane the document names still wins in the composer
+        if ((DefaultPane.Value ?? StationPaneDefault.ForNewVi(context)) is { } pane)
         {
             args.Add("--default-pane");
             args.Add(pane.ToString(System.Globalization.CultureInfo.InvariantCulture));
@@ -396,7 +324,15 @@ internal static class AixmlComposer
     /// </summary>
     internal static (int? Release, string? Note) PinnedTarget(string viPath, int? wouldWrite)
     {
-        var pin = SaveVersions.PinFor(viPath) ?? (File.Exists(viPath) ? null : SaveVersions.PinAbove(viPath));
+        var pin = SaveVersions.PinFor(viPath);
+        if (pin is null && TargetProject.Value is { } named && File.Exists(named))
+        {
+            // the project the caller named decides for a VI it does not list (yet) - also one that
+            // exists already, since a regeneration of an unlisted VI is the same case
+            if (SaveVersions.Pinned(named) is not { } own) return (null, null);
+            pin = (named, own);
+        }
+        pin ??= File.Exists(viPath) ? null : SaveVersions.PinAbove(viPath);
         if (pin is not { } p || SaveVersions.Release(p.Version) is not { } release) return (null, null);
         if (wouldWrite is { } would && release >= would) return (null, null);
         return release >= OldestTargetRelease
@@ -410,7 +346,6 @@ internal static class AixmlComposer
 
     private static string? Join(string? a, string? b) =>
         a is null ? b : b is null ? a : a + " " + b;
-
     internal static string? WarningForOlderLabView(int? labviewInUse, int? partsRelease) =>
         labviewInUse is { } lv && partsRelease is { } parts && lv < parts
             ? TargetRelease(lv, parts) is null
@@ -425,7 +360,7 @@ internal static class AixmlComposer
                         $"running it in LabVIEW {parts} and against LabVIEW's own {lv} save, not yet " +
                         $"in LabVIEW {lv} itself. NI's " +
                         $"gRPC service does not exist in LabVIEW {lv}, so backend grpc is no way out."
-                      : " and compose it with backend grpc on that station.")
+                      : ".")
             : null;
 
     /// <summary>VI -> AIXML, written to <paramref name="aixmlPath"/>.</summary>
@@ -529,33 +464,6 @@ internal static class AixmlComposer
     /// </summary>
     public static readonly AsyncLocal<string[]?> ExtraSearch = new();
 
-    /// <summary>The `searchFolders` parameter text of the tools that compose a document.</summary>
-    internal const string SearchFoldersDescription = """
-        pylabview only: more folders to resolve Calls in, ONE PER LINE, searched like the VI's own
-        folder (bare names and owners, three levels down). The classes and libraries of the .lvproj
-        above the VI, and their parent classes, are found without this.
-        """;
-
-    /// <summary>
-    /// Adds a tool's `searchFolders` (one per line) to <see cref="ExtraSearch"/> for the rest of
-    /// this call - the AsyncLocal flows into the compose and is undone when the tool returns.
-    /// Answers a refusal for a folder that does not exist, null otherwise.
-    /// </summary>
-    internal static string? UseSearchFolders(string? searchFolders)
-    {
-        var folders = (searchFolders ?? "").Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .Select(f => f.Trim('"')).Where(f => f.Length > 0).ToList();
-        if (folders.Count == 0) return null;
-        var missing = folders.Where(f => !Path.IsPathFullyQualified(f) || !Directory.Exists(f)).ToList();
-        if (missing.Count > 0)
-            return Json.Error("badArguments",
-                "searchFolders names a folder that is not an existing absolute path: " +
-                string.Join(", ", missing), new { searchFolders });
-        ExtraSearch.Value = [.. (ExtraSearch.Value ?? []).Concat(folders.Select(Path.GetFullPath))
-            .Distinct(StringComparer.OrdinalIgnoreCase)];
-        return null;
-    }
-
     /// <summary>How far above a VI the project it belongs to is looked for.</summary>
     internal const int ProjectLevels = 8;
 
@@ -581,6 +489,23 @@ internal static class AixmlComposer
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
         return [];
     }
+
+    /// <summary>
+    /// The .lvproj the CALLER named for this VI (a generating tool's projectPath) in this async
+    /// flow. A VI no project lists yet takes ITS pin before the folders' (<see cref="PinnedTarget"/>):
+    /// the week test of 2026-11-30 generated into a project pinned to 20.0 and got a 26.0 file,
+    /// because the VI was listed only afterwards and the project above it pinned 26.0.
+    /// </summary>
+    public static readonly AsyncLocal<string?> TargetProject = new();
+
+    /// <summary>
+    /// The connector pane PATTERN a new VI is composed on in this async flow (`--default-pane`),
+    /// or null for the composer's own. lvai_generate_vi sets its `panePattern` here, so the VI is
+    /// written on that pattern instead of repaired onto it afterwards: a class method composed as
+    /// its member was read by LabVIEW (execState) while still on 4833, its class kept that copy
+    /// in memory, and the next LabVIEW save wrote 4833 back over the repair (2026-11-29).
+    /// </summary>
+    public static readonly AsyncLocal<int?> DefaultPane = new();
 
     /// <summary>The project\ folder of that LabVIEW's installation, or null - the context's, not
     /// the newest installed one's, which a LabVIEW 2024 beside a 2026 would not be.</summary>

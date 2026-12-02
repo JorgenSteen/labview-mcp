@@ -378,7 +378,9 @@ omits that step, which is sound here: it only matters when the actor lives in a 
 
 ### The complete pipeline, payload and Send VI included
 
-**This is `lvai_create_message_class`.** It takes the actor's `.lvclass` and a method NAME — the
+**This is `lvai_create_message_class`.** (Since 2026-11-29 it opens the project again after
+listing the class ONLY if the project was active before the call; one it opened itself is left
+closed, `projectLeftClosed` - an AF build found it left open, request of 2026-11-28, point 1.) It takes the actor's `.lvclass` and a method NAME — the
 extension is optional — and defaults everything else: the class is `<method> Msg`, the folder sits
 beside the actor's own, and the template and `Message.lvclass` come from the LabVIEW installation
 the actor's **own parent links** land in, so they can never be from a different install than the
@@ -517,7 +519,8 @@ tool EDITS; here it is only the project the tool OPENS, because every Message Ma
 LabVIEW through `Project:Active Project`. One name, two meanings, across tools a caller uses in the
 same breath — which is the shape CLAUDE.md records as costing eighteen days when a description
 explains a mechanism that is not the one in play. Until it writes an entry, add the message class to
-the project by hand, with the project CLOSED.
+the project by hand, with the project CLOSED. *(Since 2026-11-27 it writes one: section 20,
+`projectEntry`.)*
 
 ## 8. The AddActor provider: how to create an actor INSIDE a library, 2026-09-17
 
@@ -1808,3 +1811,129 @@ convention system is not adopted here.
   *reported*
 - Two VIs appending to one log file at the same moment overwrite each other's line; give each
   writer its own file in a run that proves an order. *reported*
+
+## 20. Interface messages - a message for a method of an INTERFACE, 2026-11-27
+
+**`lvai_create_message_class` takes an interface as `actorClassPath`.** A nested actor that reports
+to its caller through an interface (NI's recommendation since LabVIEW 2020, section 19g) sends a
+message whose `Do.vi` casts the receiving actor to the interface and calls the interface method;
+the nested actor then depends on the interface and the message, never on the caller's class.
+
+**Until that day the tool refused it**, `notAnActor`: "does not descend from Actor
+Framework.lvlib:Actor.lvclass, so a message for it would have nothing to deliver to". A problem
+report (2026-11-26, LabVIEW 2026 26.3.1f1, server 3.2.0) built its interface message through a
+detour instead - a DONOR actor class with a static method mirroring the interface method's pane,
+`lvai_create_message_class` for the donor, `lvai_swap_subvis` repointing the call and the class
+constant in `Do.vi`, then deleting the donor - and noted that the check was the only obstacle.
+
+Re-measured here, same LabVIEW, pylabview backend: the unchanged helper
+`scripts/lvai_create_message_class.xml` run with `actor class path` = an interface
+(`Probe Caller Interface.lvclass`) and `actor method path` = its dynamic `RX Value.vi` (payload one
+DBL):
+
+| | |
+|---|---|
+| stages | all nine `error out` 0, `payload control count` 1 |
+| saved class | members `Send RX Value.vi`, `Do.vi`; parent `Actor Framework.lvlib:Message.lvclass` |
+| `Do.vi` export | a class constant labelled `Actor in` naming `Probe Caller Interface.lvclass` on both `To More Specific Class` nodes; the call `Probe Caller Interface.lvclass:RX Value.vi`; `Casting Utility For Actors.vim` back to `Actor` |
+| read cold, project closed | `Do.vi` and `Send RX Value.vi` `execState 1` |
+
+That is the diagram the report reached by donor and swap, with no donor: NI's `Message
+Template.lvclass` already has the shape, and `Find and Replace GObj.vi` puts whatever class it is
+handed onto the constant. So the change is the check alone: an interface passes it, and its
+installation is the LabVIEW in use (`LabViewRoots`) because there is no `Actor.lvclass` above an
+interface to walk to. A class that is neither is still `notAnActor`. The answer says
+`targetIsInterface`. The round trip itself - a parent actor implementing the interface receives the
+value a nested actor sends to its caller enqueuer - is the report's measurement (42.5 received,
+with the same `Do.vi`), not repeated here.
+
+**One run saved a broken class with every stage at 0, and `ok` now depends on the member list.**
+The first of three Message Maker runs that day - from a freshly generated copy of the helper, the
+first Message Maker call of the LabVIEW session - saved a class that still listed the template's
+`Send Template.vi` beside a `Send RX Value.vi` on disk; `Do.vi` and the Send VI were eBad
+("Owning library has blocked execution"; "This VI claims to be part of a library, but that library
+does not claim to own this VI"). The next two runs, one on a donor actor through the tool and one
+on the interface, were sound. The tool's `verify` read the member list and did not judge it; it
+now answers `ok: false` with `verify.membersMissing` when `Do.vi` or `Send <Method>.vi` is not
+listed.
+
+**The cause, read off the broken file (follow-up report, server 3.2.6, 2026-11-27).** The report
+got the same broken class every time on LabVIEW 2026 64-bit, retry included. Here, on 32-bit, it
+did not come back in seven runs: warm session, cold LabVIEW, the same class name, the same
+folder. The broken file from the morning says what happened, compared with a sound one from the
+same helper:
+
+| | broken | sound |
+|---|---|---|
+| `NI.Lib.Version` | 1.0.0.1 | 1.0.0.2 |
+| `Send Template.vi` item | still listed, `Flags` 16777219 and `State` 8663056 - the TEMPLATE's own values | renamed `Send RX Value.vi` |
+| `Do.vi` item | changed (`State` 8658944) | changed |
+| `Parent Libraries` block | missing | present |
+
+So the saved file is the class as `Add Member Data` left it, and NOTHING after that reached it -
+neither `Create Send Method`'s rename nor the final save. The helper's diagram explains how: the
+class is in no project and nothing held a reference into it once `Do.vi`'s reference was closed,
+right before `Create Send Method.vi`. A class that leaves memory there is loaded again from disk
+by `Create Send Method`'s `Open VI Reference` (on `Send Template.vi`), takes the Save As rename
+in that copy, leaves memory again when the reference closes - and the final `LVClass.Open` loaded
+the file once more and saved a class with nothing to save. Whether LabVIEW unloads it at that
+point is not deterministic from outside: in the session examined here an instance VI of `Do.vi`
+(`Do.vi:Instance:<guid>.vi`, the `Casting Utility For Actors.vim` instance) was still in memory
+after the run. `Copy Class.vi` does not hold it either: it opens the copy in the DEFAULT
+application instance and closes every reference.
+
+**Fix: the helper holds the class.** `LVClass.Open` now runs right after `Copy Class` and every
+later step follows it in the error chain; the SAME refnum saves the class at the end and is then
+closed - an open class refnum keeps a class in memory (CLAUDE.md). Measured with the changed
+helper: interface message and actor message both `ok`, members `Send RX Value.vi` and `Do.vi`,
+all four VIs `execState 1` read cold with the project closed. That the fix removes the failure on
+the reporter's station is NOT measured here - the failure did not reproduce on this one.
+`MessageClassHelperPinTests` pins the wiring.
+
+**The receiving class** gets the interface at creation (`lvai_create_class parentInterfaces`) or
+afterwards (`lvai_set_class_interfaces`, `lvclass-interfaces.md` section 2.2a), and its override of
+the interface method from `lvai_create_override` with `parentMethod`
+`"<Interface>.lvclass:<Method>.vi"` (`af-override-tools.md` section 2).
+
+**The parent link went missing next (report on server 3.2.9, LabVIEW 2026 64-bit, same day).**
+With the pin in place, the interface message listed both members, but its `.lvclass` had NO
+`<Item Type="Parent Libraries">`: the class derived from LabVIEW Object, `Send RX Value.vi` was
+eBad ("Wire: Class conflict"), and the answer still said `ok: true` with
+`inheritsFrom: Message.lvclass` - read off the decoded `NI.LVClass.Geneology`, the fallback
+`LvClass.BaseClass` takes when a file has no parent items. The morning's broken file here had the
+same gap (table above). Where the link comes from explains it: `Copy Class.vi` saves a copy of the
+template (which has no `Parent Libraries` item either, only the Geneology), opens that copy in the
+DEFAULT application instance, writes `Parent Class` there and closes the reference UNSAVED. The
+class this helper holds and saves lives in the PROJECT's instance, so whether its save writes the
+link depends on LabVIEW resolving the Geneology when it loads the copy - which it did in every run
+on 32-bit here, and did not on the reporter's 64-bit station.
+
+**Fix: the helper writes the parent itself**, on the held refnum, right after the pin:
+`LVClass.Open` of `parent class path`, `{LV.LVClassLibrary}` `write Parent Class`, close that
+reference - Copy Class's own step, in the instance that saves. And `ok` no longer trusts the
+fallback: it needs a `Parent Libraries` link that opens to the parent (`verify.parentLinked`,
+`verify.parentLinks`) AND `execState` 1 for `Do.vi` and the Send VI, read with the project open
+(`execState`). Measured after the change, 32-bit: interface and actor message `parentLinked:
+true`, `execState` 1/1, all four VIs `execState 1` cold; `MessageClassParentLinkTests` runs the
+gate on the real broken file and a sound one. On 64-bit not measured.
+
+**Not changed: the project is left open, and each close rewrites the `.lvproj`.** The tool
+reopens the project after listing the class so that a following call without `projectPath`
+finds it active. The rewrite the report saw (`NI.LV.All.SaveVersion` added) is LabVIEW's own save,
+reported by `projectRewrite` with a backup; it lost no entry.
+
+**The class is listed in the project now** (`projectEntry`, 2026-11-27): after a verified run the
+active project is saved and closed, the entry written into the `.lvproj`, and the project opened
+again - so a following call without `projectPath` still finds it active. While agents share
+LabVIEW nothing is closed and the answer says `notListed`. Until then the class was never listed
+(section 7), and the open project it left behind cost the report an entry: `lvai_create_class`
+wrote its class into the `.lvproj` LabVIEW still held, and the next tool's `reopenRetry` saved
+LabVIEW's older copy over it. `lvai_create_class` and `lvai_create_interface` therefore save and
+close the user's project first when it is the ACTIVE one (`releaseUserProject`); a project loaded
+but inactive is not detected (the by-path close would open and save a project LabVIEW does not
+hold, rewriting a pinned save version).
+
+**`lvai_create_override` strips its compiled code** (`sourceOnly`), as the hook tools have done
+since 2026-11-12: NI's override provider saves the new VI with it (report: a Message `Do.vi` and
+an Actor Core override, audit `compiled-code`). Close, strip, reopen - deferred to the next
+`lvai_close_active_project` with `projectPath` while agents share LabVIEW.

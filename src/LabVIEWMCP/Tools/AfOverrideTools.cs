@@ -50,8 +50,9 @@ internal sealed class AfOverrideTools(LvaiConnection connection)
         "New > VI for Override"), so it carries Call Parent and the parent's pane. NEVER build an
         Actor Framework override with lvai_add_class_method or AIXML: AIXML cannot author Call
         Parent and a generated override is eBad. parentMethod is an AF lifecycle name (Pre Launch
-        Init, Actor Core, Stop Core, Handle Error, Handle Last Ack Core) or, for a plain class, the
-        parent method's .vi path.
+        Init, Actor Core, Stop Core, Handle Error, Handle Last Ack Core), or the parent method's
+        .vi path, or its NAME ("Do.vi", "Message.lvclass:Do.vi") - looked up in the class's parent
+        classes AND interfaces, so a Message child's Do.vi and an interface method work too.
         Refused from the files before LabVIEW: class missing, ancestry not reaching the parent,
         method already a member or a file at the new path, static parent method.
         NEEDS A PROJECT OPEN AND ACTIVE - pass projectPath and it is opened. A failure names its
@@ -63,8 +64,9 @@ internal sealed class AfOverrideTools(LvaiConnection connection)
     public async Task<string> CreateOverrideAsync(
         [Description(@"Absolute path to the child class's .lvclass")] string classPath,
         [Description("""
-            An AF lifecycle method name ("Actor Core", "Stop Core.vi", ...) for an actor, or the
-            absolute path of the parent class method's .vi for any other class.
+            An AF lifecycle method name ("Actor Core", "Stop Core.vi", ...) for an actor; else the
+            absolute path of the parent (or interface) method's .vi, or its name as an ancestor
+            lists it ("Do.vi", "Message.lvclass:Do.vi").
             """)]
         string parentMethod,
         [Description("""
@@ -129,13 +131,24 @@ internal sealed class AfOverrideTools(LvaiConnection connection)
             var ok = verify["listed"]?.GetValue<bool>() == true
                      && verify["fileOnDisk"]?.GetValue<bool>() == true
                      && verify["dynamicDispatch"]?.GetValue<bool?>() is not false;
+
+            // NO COMPILED CODE IN A WRITTEN VI. NI's override provider saves the new VI from the
+            // project's instance with its compiled code - reported 2026-11-27 (server 3.2.6) for a
+            // Message Do.vi and an Actor Core override, audit `compiled-code`; the hook tools have
+            // stripped the same provider's output since 2026-11-12. Same route as theirs: close,
+            // strip, reopen - or deferred to the next close while agents share LabVIEW.
+            var sourceOnly = ok ? await SourceOnlyAsync(plan.NewViPath, project, null, steps, timeoutSeconds, ct) : null;
+            ok = ok && sourceOnly?["ok"]?.GetValue<bool>() != false;
             return Json.Document(new JsonObject
             {
                 ["ok"] = ok,
+                ["sourceOnly"] = sourceOnly,
                 ["overridePath"] = plan.NewViPath,
                 ["classPath"] = plan.ClassPath,
                 ["parentMethodPath"] = plan.ParentVi,
                 ["lifecycleMethod"] = plan.Lifecycle,
+                ["interfaceMethod"] = plan.ParentIsInterface ? true : null,
+                ["body"] = plan.ParentIsInterface ? InterfaceOverrideNote : null,
                 ["viNameInMemory"] = plan.ViNameInMemory,
                 ["newItemId"] = DqmhTools.Scalar(values, "NewItemID"),
                 ["verify"] = verify,
@@ -188,7 +201,24 @@ internal sealed class AfOverrideTools(LvaiConnection connection)
     /// <summary>Everything lvai_create_override decides from the files.</summary>
     internal sealed record CreatePlan(string ClassPath, string ClassName, string ParentVi,
         string ParentClassPath, string? Lifecycle, string NewViPath, string ViNameInMemory,
-        string? ExpectedScope);
+        string? ExpectedScope, bool ParentIsInterface = false);
+
+    /// <summary>
+    /// What an override of an INTERFACE method is, and how it gets a body. Measured 2026-11-30 (the
+    /// week test, Counter.lvclass overriding Resettable.lvclass:Reset.vi): NI's provider wrote the
+    /// class wire through and nothing else - no Call Parent, `error in` and `error out` unwired, the
+    /// interface's description copied - so lvai_af_add_hook had no wire to cut
+    /// (panelTerminalNotWired; with wireError false, hookInputUnfed). Composing the member in one
+    /// pass on pylabview gave a working Reset.vi at once.
+    /// </summary>
+    internal const string InterfaceOverrideNote =
+        "This overrides an INTERFACE method: NI's provider writes the class wire through and nothing " +
+        "else - no Call Parent, error in and error out UNWIRED, the interface's description copied. " +
+        "lvai_af_add_hook cannot hook into it (it cuts an existing wire). Write the body by composing " +
+        "the member in ONE pass instead: lvai_generate_vi of `<Class>.lvclass\\3A<Method>.vi` into the " +
+        "class's folder, panePattern 4815, `ref{UDClassInst}` terminals with class= and " +
+        "connection=\"dynamic\", error in wired to error out (docs/class-method-tooling.md §3f) - it " +
+        "replaces this file, so close the project first.";
 
     /// <summary>
     /// The file-level checks of A1, in the order a failure is cheapest to explain. Returns the
@@ -213,6 +243,7 @@ internal sealed class AfOverrideTools(LvaiConnection connection)
 
         string parentVi, parentClass;
         string? expectedScope;
+        var parentIsInterface = false;
         var lifecycle = AfOverrides.Lifecycle(parentMethod);
         if (lifecycle is not null && !parentMethod.Contains('\\') && !parentMethod.Contains('/'))
         {
@@ -232,15 +263,36 @@ internal sealed class AfOverrideTools(LvaiConnection connection)
         }
         else
         {
-            parentVi = Path.GetFullPath(parentMethod);
-            if (!parentVi.EndsWith(".vi", StringComparison.OrdinalIgnoreCase) || !File.Exists(parentVi))
+            // THREE SPELLINGS: the parent .vi's path; the member's NAME ("Do.vi",
+            // "Message.lvclass:Do.vi"), looked for in the class's own ancestry - parent classes AND
+            // interfaces; or the symbolic URL the parent's class file writes
+            // ("/<vilib>/ActorFramework/Message/Do.vi"). Only the path existed before 2026-11-27.
+            LvClass.ClassInfo owner;
+            var looksLikePath = Path.IsPathFullyQualified(parentMethod) ||
+                                (parentMethod.Contains('\\') && !parentMethod.StartsWith("/<", StringComparison.Ordinal));
+            if (looksLikePath)
+            {
+                parentVi = Path.GetFullPath(parentMethod);
+                if (!parentVi.EndsWith(".vi", StringComparison.OrdinalIgnoreCase) || !File.Exists(parentVi))
+                    return (null, Json.Error("parentMethodMissing", $"No parent method .vi at '{parentVi}'."));
+                if (OwningClass(parentVi) is not { } listed)
+                    return (null, Json.Error("parentMethodNotAMember",
+                        $"No .lvclass beside '{parentVi}' lists it as a member, so it is not a class " +
+                        "method that can be overridden."));
+                owner = listed;
+            }
+            else if (InheritedMethod(full, parentMethod) is { } inherited)
+            {
+                (owner, parentVi) = inherited;
+            }
+            else
+            {
                 return (null, Json.Error("parentMethodMissing",
                     $"'{parentMethod}' is neither an AF lifecycle method (" +
-                    string.Join(", ", AfOverrides.LifecycleMethods) + ") nor an existing .vi."));
-            if (OwningClass(parentVi) is not { } owner)
-                return (null, Json.Error("parentMethodNotAMember",
-                    $"No .lvclass beside '{parentVi}' lists it as a member, so it is not a class " +
-                    "method that can be overridden."));
+                    string.Join(", ", AfOverrides.LifecycleMethods) + "), nor an existing .vi, nor a " +
+                    $"method an ancestor class or interface of '{info.ClassName}' lists under that name.",
+                    new { classPath = full, ancestors = info.Ancestors }));
+            }
             parentClass = owner.Path;
             var member = owner.Members.First(m => string.Equals(m.Name, Path.GetFileName(parentVi),
                 StringComparison.OrdinalIgnoreCase));
@@ -254,6 +306,7 @@ internal sealed class AfOverrideTools(LvaiConnection connection)
                     "override its methods.",
                     new { classPath = full, parentClassPath = parentClass, ancestors = info.Ancestors }));
             expectedScope = ScopeWord(member.Scope);
+            parentIsInterface = owner.IsInterface;
         }
 
         var fileName = Path.GetFileName(parentVi);
@@ -276,7 +329,7 @@ internal sealed class AfOverrideTools(LvaiConnection connection)
                 $"The folder of '{target}' does not exist; Save.Instrument does not create it."));
 
         return (new CreatePlan(full, info.ClassName, parentVi, parentClass, lifecycle, target,
-            AfOverrides.ViNameInMemory(info, fileName), expectedScope), null);
+            AfOverrides.ViNameInMemory(info, fileName), expectedScope, parentIsInterface), null);
     }
 
     /// <summary>The class file that lists <paramref name="vi"/>, looked for beside it and two folders up.</summary>
@@ -289,30 +342,68 @@ internal sealed class AfOverrideTools(LvaiConnection connection)
                 LvClass.ClassInfo info;
                 try { info = LvClass.Read(candidate); }
                 catch (Exception e) when (e is InvalidDataException or System.Xml.XmlException or IOException) { continue; }
-                if (info.Members.Any(m => m.Url.Length > 0 && string.Equals(
-                        Path.GetFullPath(Path.Combine(info.Path, m.Url.Replace('/', '\\'))), vi,
+                // through LvClass.MemberPath: a vi.lib class names its members symbolically
+                // (/<vilib>/ActorFramework/Message/Do.vi), which is no relative path
+                if (info.Members.Any(m => string.Equals(LvClass.MemberPath(info.Path, m.Url), vi,
                         StringComparison.OrdinalIgnoreCase)))
                     return info;
             }
         return null;
     }
 
-    /// <summary>True when the parent links of <paramref name="child"/> reach <paramref name="ancestor"/>.</summary>
-    internal static bool Descends(string child, string ancestor)
+    /// <summary>
+    /// True when the parent links of <paramref name="child"/> reach <paramref name="ancestor"/> -
+    /// through its parent CLASSES and through the INTERFACES it (or an ancestor) implements: an
+    /// interface method is overridden like any other (measured 2026-11-27, NI's provider on an
+    /// interface's dynamic method), and the class chain alone refused it as `notADescendant`.
+    /// </summary>
+    internal static bool Descends(string child, string ancestor) =>
+        Ancestry(child).Any(a => string.Equals(a.Path, Path.GetFullPath(ancestor), StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>Every class and interface above <paramref name="classPath"/>, nearest first.</summary>
+    internal static IEnumerable<LvClass.ClassInfo> Ancestry(string classPath)
     {
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var current = child;
-        for (var depth = 0; depth < 16 && seen.Add(Path.GetFullPath(current)); depth++)
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { Path.GetFullPath(classPath) };
+        var queue = new Queue<string>();
+        queue.Enqueue(classPath);
+        for (var visited = 0; queue.Count > 0 && visited < 64; visited++)
         {
             LvClass.ClassInfo info;
-            try { info = LvClass.Read(current); }
-            catch (Exception e) when (e is InvalidDataException or System.Xml.XmlException or IOException) { return false; }
-            if (info.BaseClass?.ResolvedPath is not { Length: > 0 } parent || !File.Exists(parent)) return false;
-            if (string.Equals(Path.GetFullPath(parent), Path.GetFullPath(ancestor), StringComparison.OrdinalIgnoreCase))
-                return true;
-            current = parent;
+            try { info = LvClass.Read(queue.Dequeue()); }
+            catch (Exception e) when (e is InvalidDataException or System.Xml.XmlException or IOException) { continue; }
+            if (visited > 0) yield return info;
+            // the base class first, so the nearest implementation of a method is found first
+            foreach (var link in info.ParentLinks.OrderBy(l => l.Kind == LvClass.ParentLink.Interface ? 1 : 0))
+                if (link.ResolvedPath is { Length: > 0 } parent && File.Exists(parent) && seen.Add(Path.GetFullPath(parent)))
+                    queue.Enqueue(parent);
         }
-        return false;
+    }
+
+    /// <summary>
+    /// The ancestor method <paramref name="spec"/> names: a member name ("Do.vi", "Do",
+    /// "Message.lvclass:Do.vi") or the symbolic URL its class file writes. The nearest ancestor
+    /// that lists it and whose file exists; null when none does.
+    /// </summary>
+    internal static (LvClass.ClassInfo Owner, string Vi)? InheritedMethod(string classPath, string spec)
+    {
+        spec = spec.Trim();
+        var symbolic = spec.StartsWith("/<", StringComparison.Ordinal);
+        var parts = spec.Split(':', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length == 0) return null;
+        var file = parts[^1].EndsWith(".vi", StringComparison.OrdinalIgnoreCase) ? parts[^1] : parts[^1] + ".vi";
+        var ownerName = !symbolic && parts.Length > 1 ? parts[^2] : null;
+        foreach (var ancestor in Ancestry(classPath))
+        {
+            if (ownerName is not null &&
+                !string.Equals(ancestor.ClassName + ".lvclass", ownerName, StringComparison.OrdinalIgnoreCase))
+                continue;
+            var member = ancestor.Members.FirstOrDefault(m => symbolic
+                ? string.Equals(m.Url, spec, StringComparison.OrdinalIgnoreCase)
+                : string.Equals(m.Name, file, StringComparison.OrdinalIgnoreCase));
+            if (member is not null && LvClass.MemberPath(ancestor.Path, member.Url) is { } vi && File.Exists(vi))
+                return (ancestor, vi);
+        }
+        return null;
     }
 
     /// <summary>The bare scope word of <see cref="LvClass.Member.Scope"/>.</summary>
@@ -359,7 +450,10 @@ internal sealed class AfOverrideTools(LvaiConnection connection)
         Title = "Hook a member VI into an override, beside, before or after Call Parent")]
     [Description("""
         AF: places ONE hook VI (normally a member of the same class) on an override's diagram,
-        wires it by NAME and saves override and class. Create the override first with
+        wires it BY TERMINAL (a name stem: `error in` finds `error in (no error)` on either side,
+        `resolvedByTerminal`) and saves override and class. Handle Last Ack Core's `Last Ack` and
+        Handle Error's `stop actor?` are wired to hook terminals of that name; others through
+        extraTerminalsJson. Create the override first with
         lvai_create_override. Shapes: `branch` - tapped off the class input beside Call Parent
         (runs in parallel, e.g. Actor Core's helper loop); `series` - between the inputs and Call
         Parent; `seriesAfter` - between Call Parent and the outputs (Pre Launch Init body, Handle
@@ -399,6 +493,14 @@ internal sealed class AfOverrideTools(LvaiConnection connection)
         [Description("The hook's error output; defaults to 'error out'")] string? hookErrorOut = null,
         [Description("Keep an existing shape: allow a Handle Error hook before Call Parent")]
         bool allowHandleErrorBeforeCallParent = false,
+        [Description("""
+            More pane terminals to wire, beside class and error: a JSON array of
+            {"panel":"Last Ack","hookIn":"Last Ack"} (an input of the override, branched into the
+            hook) or {"panel":"stop actor?","hookIn":"stop actor? in","hookOut":"stop actor?"} (an
+            output, cut through a seriesAfter hook). Omitted: Handle Last Ack Core's `Last Ack` and
+            Handle Error's `stop actor?` are wired when the hook has terminals of that name.
+            """)]
+        string? extraTerminalsJson = null,
         [Description("Place the hook even when the same VI is already on the diagram")]
         bool allowSecondInstance = false,
         [Description("Read the diagram and return the planned wires; change nothing")] bool dryRun = false,
@@ -419,9 +521,12 @@ internal sealed class AfOverrideTools(LvaiConnection connection)
             if (projectPath is { Length: > 0 } && !File.Exists(projectPath))
                 return Json.Error("badArguments", $"No .lvproj at projectPath '{projectPath}'.");
 
+            var (explicitExtras, extrasError) = ParseExtras(extraTerminalsJson);
+            if (extrasError is not null) return Json.Error("badArguments", extrasError);
             var request = Request(parsed, target!, wireError, sourceHookName, classTerminalPrefix,
                 hookClassIn, hookClassOut, hookErrorIn, hookErrorOut, allowHandleErrorBeforeCallParent);
             var plan = AfOverrides.Plan(request);
+            if (explicitExtras is not null) AfOverrides.AddExtras(plan, request, explicitExtras);
             if (plan.Problems.Count > 0) return Refuse(plan, request, null);
             if (StatusTools.ScriptsDirectory() is not { } scripts)
                 return Json.Error("scriptsMissing", "No scripts folder next to the exe.");
@@ -449,7 +554,14 @@ internal sealed class AfOverrideTools(LvaiConnection connection)
                     new { helperError = readError, error = read is null ? null : DqmhTools.Failed(read), steps });
             var diagram = Diagram.From(read);
 
-            // ---- 3. the checks that need both
+            // ---- 3. the checks that need both - every name resolved BY TERMINAL first (point 10
+            // of the 2026-11-28 request: `error in` against an override's `error in (no error)`)
+            var hookInNames = hookTerms.Inputs.Select(t => t.Name).ToList();
+            var hookOutNames = hookTerms.Outputs.Select(t => t.Name).ToList();
+            var autoExtras = explicitExtras is null
+                ? AfOverrides.AutoExtras(request.Pane, parsed, hookInNames, hookOutNames) : [];
+            AfOverrides.AddExtras(plan, request, autoExtras);
+            var resolvedNames = AfOverrides.ResolveNames(plan, parsed, hookInNames, hookOutNames, diagram.PanelNames);
             AfOverrides.Check(plan, request, hookTerms.Inputs, hookTerms.Outputs,
                 diagram.PanelNames, diagram.WireEnds);
             string? source = null;
@@ -470,6 +582,10 @@ internal sealed class AfOverrideTools(LvaiConnection connection)
                     "twice. Remove it with lvai_af_remove_hook first, or pass allowSecondInstance."));
             var detail = Detail(plan, request, hookTerms, diagram, target, hook);
             if (source is not null) detail["sourceHookMatched"] = source;
+            if (resolvedNames.Count > 0) detail["resolvedByTerminal"] = DqmhHeadless.Array(resolvedNames);
+            if (autoExtras.Count > 0)
+                detail["extraTerminalsFound"] = DqmhHeadless.Array(autoExtras.Select(x =>
+                    x.HookOut is null ? $"{x.Panel} -> hook {x.HookIn}" : $"{x.Panel} through hook {x.HookIn} / {x.HookOut}"));
             if (plan.Problems.Count > 0) return Refuse(plan, request, detail);
 
             // The save after placing writes the whole override, so edits already pending on it
@@ -978,6 +1094,33 @@ internal sealed class AfOverrideTools(LvaiConnection connection)
             sourceHook, hout, eout, allowHandleErrorBeforeCallParent);
     }
 
+    /// <summary>`extraTerminalsJson`: null when not given; keys panel, hookIn, hookOut, nothing else.</summary>
+    internal static (List<AfOverrides.ExtraWire>? Extras, string? Error) ParseExtras(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return (null, null);
+        JsonNode? root;
+        try { root = JsonNode.Parse(json); }
+        catch (System.Text.Json.JsonException e) { return (null, $"extraTerminalsJson is not JSON: {e.Message}"); }
+        if (root is not JsonArray items)
+            return (null, "extraTerminalsJson must be a JSON array of {\"panel\",\"hookIn\",\"hookOut\"} objects.");
+        var extras = new List<AfOverrides.ExtraWire>();
+        foreach (var item in items)
+        {
+            if (item is not JsonObject o)
+                return (null, "Each entry of extraTerminalsJson is an object {\"panel\",\"hookIn\",\"hookOut\"}.");
+            var unknown = o.Select(kv => kv.Key).Where(k => k is not ("panel" or "hookIn" or "hookOut")).ToList();
+            if (unknown.Count > 0)
+                return (null, $"extraTerminalsJson: unknown key(s) {string.Join(", ", unknown)} - only panel, hookIn, hookOut.");
+            string? S(string k) => o[k] is JsonValue v && v.TryGetValue<string>(out var s) && s.Trim().Length > 0 ? s.Trim() : null;
+            if (S("panel") is not { } panel)
+                return (null, "Each entry of extraTerminalsJson names the override's terminal as \"panel\".");
+            if (S("hookIn") is null && S("hookOut") is null)
+                return (null, $"extraTerminalsJson entry '{panel}' names no hook terminal (hookIn, hookOut).");
+            extras.Add(new(panel, S("hookIn"), S("hookOut")));
+        }
+        return (extras, null);
+    }
+
     /// <summary>What the dry-run read reported about the override's diagram.</summary>
     internal sealed record Diagram(List<string> PanelNames, Dictionary<string, int> WireEnds,
                                    List<string> SubVis, List<string> NodeClasses)
@@ -1030,7 +1173,7 @@ internal sealed class AfOverrideTools(LvaiConnection connection)
         return Json.Error(first.Kind, first.Message + " Nothing was changed.", body);
     }
 
-    private async Task<(string? Project, string? Error)> EnsureProjectAsync(
+    internal async Task<(string? Project, string? Error)> EnsureProjectAsync(
         string? projectPath, JsonArray steps, int timeoutSeconds, CancellationToken ct)
     {
         var actions = new ActionTools(connection);

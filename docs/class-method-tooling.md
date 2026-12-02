@@ -294,6 +294,46 @@ its last closing brace** — a field name may contain a dot (`double.Max. Spannu
 where `0x2C` was data. A cluster whose last field is a string ends in a trailing comma: `[false,0,]`
 is what NI's own exports carry and is not a typo.
 
+## 3f. One pass on pylabview: a method composed as its member (2026-11-29)
+
+The route above exists because AIXML on NI's converter cannot write a class-typed terminal. The
+pylabview composer can, and it writes a VI named `X.lvclass\3AM.vi` as that class's member (LIBN),
+so the stand-in, the retype and the membership helper are not needed there. An Actor Framework
+build (request of 2026-11-28) needed five agent passes per actor on the stand-in route and wrote
+its logic as plain VIs on clusters instead.
+
+What one `lvai_generate_vi` composes, measured on `Root Actor.lvclass` / `Special Actor.lvclass`
+(child): `ref{UDClassInst}` terminals with `class=` (name, `Lib.lvlib\3AX.lvclass` or the escaped
+path - on a Control and Indicator since that day, on a Constant since 2026-11-27) or the
+`<?lvmcp classes?>` trailer; `connection="dynamic"`; Unbundle/Bundle By Name on the class wire; a
+`Call` of a sibling method (`Root Actor.lvclass\3ARead Enqueuer.vi`); `Call Parent Class Method`
+in an override. Three things were missing, each found by measuring:
+
+1. **The class did not list the method** - "This VI claims to be part of a library, but that
+   library does not claim to own this VI", the only error. `ClassMemberListing` now writes the
+   `<Item>` into the `.lvclass` right after the compose and before LabVIEW reads the VI (the answer's
+   `classMembership`: listed / alreadyListed / classNotFound). LabVIEW's next save of the class kept
+   the hand-written item and filled in its properties. The class is a file we write: no project may
+   hold it open.
+2. **The pane came back on 4833** although `panePattern` 4815 was asked and repaired: the execState
+   read loaded the member on 4833, its class kept that copy, and the next LabVIEW save (tidy,
+   clean-up) wrote it back over the repair - `connectorPane` then reported two violations.
+   `panePattern` is now handed to the composer (`--default-pane`, `AixmlComposer.DefaultPane`), so
+   the VI is written on the pattern.
+3. **`class=` worked only on constants**; a terminal needed the trailer.
+
+Result: method and override `execState 1` on 4815; `Check Three.vi` calling
+`Root Actor.lvclass:Add Three.vi` on a `Special Actor` object read Count 2 and Extra 1 - dispatched
+to the override, which called the parent. `lvai_add_class_method` stays for the grpc backend and for
+making an EXISTING VI a member.
+
+**A child object wired into a parent's method** (2026-11-30): the reader names such a call by the
+class that OWNS the method, not by the wired object's class, which LabVIEW's link record carries
+and which named a method that does not exist and crashed LabVIEW on regeneration. A class
+constant keeps the class `class=` or the `<?lvmcp classes?>` trailer names, even where the Call it
+feeds takes the parent - it silently became the parent until then. The test generators name a
+`seedClassPath` the same way. `docs/integration-test-af-branch.md` F3, F4, F6.
+
 ## 4. The orchestration rule
 
 **One agent, one output directory.** Two agents were given `C:\temp\HAL_Daq\Tests\` and overwrote
@@ -2024,3 +2064,43 @@ Two findings on the way, neither in the In Place Element itself:
   `badWireCleanup`) and `stepsRun`, the step names; a failed method, or one whose cleanup lost a
   connection, keeps every step. `verbose: true` returns everything, as before.
   `ClassMethodCompactAnswerTests` pins it.
+
+## 4u. Two faults a real build found in `lvai_add_class_method` - 2026-11-27
+
+Both showed while an agent built the Actor Framework interface example
+(`labview-actor-framework.md` section 20) and both are fixed.
+
+### A class terminal authored as a CLUSTER stand-in failed verify
+
+`Parent Actor.lvclass:Store Value.vi` reads and writes its own fields, so its class terminals were
+authored as the private data cluster, `cluster{double.Last Value,path.Report File}`
+(`lvclass-interfaces.md` 3.0.2). The tool answered `ok: false, failedAtStep: verify` for a correct
+member: both terminals class-typed on disk, the VI listed. Bad-wire clean-up, layout and icon were
+skipped.
+
+Cause: the count of `stdPath` objects expected to REMAIN included the path elements of every
+cluster control - the class terminals' stand-ins too. The retype replaces a class terminal whole,
+so 2 were expected and 0 were left. `ExpectedPathObjects` now leaves the class terminals out.
+Reproduced after the fix with the same AIXML as a new member of a copy of the class: `ok: true`,
+`pathStandInsLeft 0`, every step run.
+
+### A refused re-run had already dropped the member
+
+A re-run over `Parent Actor.lvclass:RX Value.vi` (an interface override) dropped the class entry
+in the project-closed window and THEN validated the AIXML. The validation refused it, and the
+class stood without its override - every member broken - until the next call.
+
+Two causes, two changes:
+
+- **The pane check and the validation now run before anything changes** - before the loaded-callers
+  check, the project close and the drop. A method refused there keeps its entry and its file
+  (`classEntry: left as it was`), and when every method is refused no project is closed at all.
+- **The refusal itself was wrong.** On pylabview the validation composes into a scratch folder, and
+  a `Call` to a member of the method's own class resolved to nothing: "no Parent Actor.lvclass in
+  the installation or near the caller". The class's folder and the project's folder are now given
+  to the composer as search folders for that step. The agent had gone round it with
+  `validateFirst: false`; the same re-run with validation ON now answers `ok: true` with
+  `preValidate` among its steps, and the application still returned 42.5 afterwards.
+
+Not changed: a re-run over a member that a LOADED VI calls is still refused
+(`memberHasLoadedCallers`), which is why the first fault was reproduced on a copy.

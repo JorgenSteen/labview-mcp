@@ -98,6 +98,476 @@ SCALARS = {
 # the Vision palette. Measured: Replace + Save.Instrument on a composed VI, panel object plugInDDO
 # typed IMAQ Image.ctl, still source-only, executable, runs.
 # a combo box's style as the composer reads it - NI's AIXML has none (_set_combo_box)
+# A Boolean CONTROL's MECHANICAL ACTION, as `style=`: bits 16-18 of its ddo objFlags. Measured
+# 2026-11-29 (docs/aixml-reference.md, "Mechanical action"): six booleans set through VI Server
+# `Mechanical Action` 0..5 (the dialog's order) and saved by LabVIEW, the flags read per LABEL; then
+# each style composed and LabVIEW's `Mechanical Action` read back 0..5. 0x20000 is the latch bit in
+# every latch variant (what lvai_running_vi and describe_vi `booleanActions` test). `latched` is NI's
+# own spelling and stays 0x20000, what NI's converter writes; NI's palette Stop buttons carry 0x60000.
+MECHANICAL_ACTIONS = {
+    "switchWhenPressed": 0x00000,
+    "switchWhenReleased": 0x40000,
+    "switchUntilReleased": 0x10000,
+    "latchWhenPressed": 0x20000,
+    "latched": 0x20000,
+    "latchWhenReleased": 0x60000,
+    "latchUntilReleased": 0x30000,
+}
+# The front panel WINDOW BEHAVIOR, LVSR Flags12, measured 2026-11-29 (docs/vi-execution-settings.md):
+# a bit set alone in a copy of one VI, LabVIEW's VI Server `Front Panel Window:Behavior` read back -
+# WndBit0 4 (Modal), WndFloatUnk1 3 (Floating/Auto-Hide), WndFloatUnk1 + WndBit10 2 (Floating),
+# none 1 (Default). NI's Error Code Dialog.vi carries WndBit0. A VI Server WRITE of the property
+# answered no error and changed nothing on a VI in edit mode, so the file is the route.
+WINDOW_BEHAVIORS = {
+    "default": {"WndBit0": "0", "WndFloatUnk1": "0", "WndBit10": "0"},
+    "floating": {"WndBit0": "0", "WndFloatUnk1": "1", "WndBit10": "1"},
+    "floating/auto-hide": {"WndBit0": "0", "WndFloatUnk1": "1", "WndBit10": "0"},
+    "modal": {"WndBit0": "1", "WndFloatUnk1": "0", "WndBit10": "0"},
+}
+MECHANICAL_ACTION_MASK = 0x70000
+
+# The front panel WINDOW's place, size and scroll bars, as `<?lvmcp window left= top= width= height=
+# scrollBars=?>` after </VI> (beside `behavior=`). left/top/width/height are VI Server's
+# `Front Panel Window:Panel Bounds` - the content area a user sees; Window Bounds adds a frame
+# LabVIEW draws and stores nowhere. Measured on LabVIEW 2026, 2026-12-01 (docs/aixml-reference.md,
+# "Panel window"; experiments/fp-state-measure/patch_window.py, Read Panel Window.vi): the FPHb root's
+# `origin` is the content's top-left on screen, written (LEFT, TOP); its `pBounds` is the panel area
+# INCLUDING scroll bars that show - only its SIZE counts; Panel Bounds = origin + that size, less 17 px
+# per dimension while the scroll bars show (10 NI VIs, 6 shown and 4 hidden, all exact). The top-level
+# pane's `paneFlags` 0xC hides the scroll bars (VI Server Show Scroll Bars false; 396 of 400 NI VIs
+# have neither bit, 4 both, none one); its parts 28 (content), 39 (vertical bar), 38 (horizontal) and
+# 44 (corner) are laid out W' x H' = the pane less 17 where the bars show, the whole pane where they
+# do not, and a hidden bar carries objFlags 0x8. With the bars hidden LabVIEW takes the panel size
+# from part 28 - patching pBounds alone left the old size and LabVIEW's save wrote it back - so every
+# one is written. LabVIEW's save also writes LVSR FrontPanel ShowScrollBar 0 (hidden) / 3 (shown).
+WINDOW_GEOMETRY_KEYS = ("left", "top", "width", "height", "scrollBars")
+WINDOW_KEYS = WINDOW_GEOMETRY_KEYS + ("behavior",)
+WINDOW_SCROLL_BAR = 17          # px a shown scroll bar takes from the panel (Windows, LabVIEW 2026)
+WINDOW_SCROLL_HIDDEN = 0xC      # paneFlags bits: both scroll bars hidden
+WINDOW_MAX_SIZE = 16384         # px; pBounds is a 16-bit rectangle - a larger panel is a typo
+WINDOW_MAX_POS = 16384          # |left|, |top| on any screen arrangement
+
+
+def parse_window_trailer(attrs):
+    """{key: value} of a `<?lvmcp window ...?>` trailer, checked: (behavior, geometry dict). Raises
+    Unsupported naming the key - an unknown key or a value the composer cannot write is refused,
+    never dropped (aixml_lint.py and AixmlCheck.cs refuse the same before the composer runs)."""
+    behavior, geo = None, {}
+    for k, v in attrs.items():
+        if k == "behavior":
+            behavior = next((b for b in WINDOW_BEHAVIORS if re.sub("[^a-z]", "", b) == re.sub("[^a-z]", "", v.lower())), None)
+            if behavior is None:
+                raise Unsupported("<?lvmcp window behavior=%r?>: not one of %s" % (v, ", ".join(sorted(WINDOW_BEHAVIORS))))
+        elif k == "scrollBars":
+            if v not in ("true", "false"):
+                raise Unsupported('<?lvmcp window scrollBars=%r?>: write "true" or "false"' % v)
+            geo[k] = v == "true"
+        elif k in WINDOW_GEOMETRY_KEYS:
+            if not re.fullmatch(r"-?\d+", v):
+                raise Unsupported("<?lvmcp window %s=%r?>: not an integer (pixels)" % (k, v))
+            n = int(v)
+            if k in ("width", "height") and not 1 <= n <= WINDOW_MAX_SIZE:
+                raise Unsupported("<?lvmcp window %s=%r?>: the panel's %s must be 1..%d px" % (k, v, k, WINDOW_MAX_SIZE))
+            if k in ("left", "top") and abs(n) > WINDOW_MAX_POS:
+                raise Unsupported("<?lvmcp window %s=%r?>: beyond +-%d px" % (k, v, WINDOW_MAX_POS))
+            geo[k] = n
+        else:
+            raise Unsupported("<?lvmcp window %s=...?>: not a window setting the composer writes - known: %s"
+                              % (k, ", ".join(WINDOW_KEYS)))
+    return behavior, geo
+
+
+def read_panel_window(fp):
+    """The panel window of a front-panel heap as VI Server reads it: {left, top, width, height,
+    scrollBars} (Panel Bounds; see WINDOW_GEOMETRY_KEYS above), or None when the heap has no top-level
+    pane. With only ONE scroll bar hidden (no NI VI scanned has it) the size is not known: left/top only."""
+    if fp is None:
+        return None
+    pane = fp.find("root/paneHierarchy")
+    org, pb = fp.findtext("origin"), fp.findtext("pBounds")
+    if pane is None or org is None or pb is None:
+        return None
+    left, top = [int(x) for x in org.strip("() ").split(",")][:2]
+    t, l, b, r = lvheap.parse_bounds(pb)
+    bits = int(pane.findtext("paneFlags") or 0) & WINDOW_SCROLL_HIDDEN
+    win = {"left": left, "top": top}
+    if bits in (0, WINDOW_SCROLL_HIDDEN):
+        shown = bits == 0
+        sb = WINDOW_SCROLL_BAR if shown else 0
+        win.update(width=r - l - sb, height=b - t - sb, scrollBars=shown)
+    return win
+
+
+_SKELETON_WINDOW = []
+
+
+def skeleton_window():
+    """The panel window every composed VI gets without a trailer (the skeleton's: left 466, top 209,
+    817 x 520, scroll bars shown). The reader leaves a window equal to it out of an export."""
+    if not _SKELETON_WINDOW:
+        path = os.path.join(OWN_PARTS, "skeleton", "skeleton_FPHb.xml")
+        _SKELETON_WINDOW.append(read_panel_window(ET.parse(path).getroot()) if os.path.isfile(path) else None)
+    return _SKELETON_WINDOW[0]
+
+
+def window_trailer(win, behavior):
+    """The `<?lvmcp window ...?>` trailer text for a read window and behavior, or "" when both are
+    the composer's defaults - so an export of a composed VI that asked for neither carries none."""
+    parts = []
+    if win and win != skeleton_window():
+        for k in ("left", "top", "width", "height"):
+            if k in win:
+                parts.append('%s="%d"' % (k, win[k]))
+        if win.get("scrollBars") is False:
+            parts.append('scrollBars="false"')
+    if behavior:
+        parts.append('behavior="%s"' % behavior)
+    return "<?lvmcp window %s?>" % " ".join(parts) if parts else ""
+
+
+def set_panel_window(fp, main, geo):
+    """Write a panel window (left/top/width/height as Panel Bounds, scrollBars) into a front-panel heap
+    and the LVSR record; a key geo leaves out keeps what the heap has. The pane's scroll position goes
+    back to (0, 0), where the composer lays out the controls. Returns the window as written."""
+    now = read_panel_window(fp)
+    pane = fp.find("root/paneHierarchy")
+    if now is None or pane is None:
+        raise Unsupported("<?lvmcp window?>: the front panel has no top-level pane to size")
+    win = dict(now)
+    win.update(geo)
+    if "width" not in win or "height" not in win:
+        raise Unsupported("<?lvmcp window?>: the panel shows one scroll bar only - give width, height and scrollBars")
+    shown = win["scrollBars"]
+    sb = WINDOW_SCROLL_BAR if shown else 0
+    W, H = win["width"] + sb, win["height"] + sb
+    fp.find("origin").text = "(%d, %d)" % (win["left"], win["top"])
+    rect = "(0, 0, %d, %d)" % (H, W)
+    fp.find("pBounds").text = rect
+    pane.find("bounds").text = rect
+    pf = pane.find("paneFlags")
+    pf.text = str((int(pf.text) | WINDOW_SCROLL_HIDDEN) if not shown else (int(pf.text) & ~WINDOW_SCROLL_HIDDEN))
+    if pane.find("origin") is not None:
+        pane.find("origin").text = "(0, 0)"
+    w, h = win["width"], win["height"]
+    S = WINDOW_SCROLL_BAR
+    layout = {"28": (0, 0, h, w), "39": (0, w, h, w + S), "38": (h, 0, h + S, w), "44": (h, w, h + S, w + S)}
+    for p in pane.find("partsList"):
+        pid = p.findtext("partID")
+        if pid not in layout or p.find("bounds") is None:
+            continue
+        p.find("bounds").text = lvheap.fmt_bounds(layout[pid])
+        of = p.find("objFlags")
+        if pid != "28" and of is not None:
+            of.text = str((int(of.text) & ~0x8) if shown else (int(of.text) | 0x8))
+    lvfp = main.find("LVSR/Section/FrontPanel") if main is not None else None
+    if lvfp is not None and lvfp.get("ShowScrollBar") is not None:
+        lvfp.set("ShowScrollBar", "3" if shown else "0")
+    return win
+
+# A front-panel control's VISIBLE and DISABLED state, as `visible=` and `disabled=` on Control and
+# Indicator - NI's AIXML has neither (its schema is closed; lvai_generate_vi strips both on grpc and
+# reports `frontPanelStateIgnored`). Measured on LabVIEW 2026, 2026-12-01 (docs/aixml-reference.md,
+# "Visible and disabled"): the bits live in the CONTROL RECORD's own objFlags - the fPDCO's child
+# `ddo` (stdNum, stdBool, stdString, ...), never the fPDCO's objFlags, which hold the pane bits
+# 0x10000/0x200/0x80. 0x8 = not visible, 0x200 = Disabled, 0x280 = Disabled and Grayed Out. A
+# TYPEDEF instance (ddo class typeDef, the holder) carries 0x8 on the HOLDER and 0x200/0x80 on its
+# BODY - the element of the holder's partsList that is neither label nor annex: written on the
+# holder LabVIEW reads them right, but its next save MOVES the disable bits to the body. Evidence:
+# 316 shipping example VIs scanned, the 7 with bits agree with VI Server (Resizable Panel with
+# Splitter Bars.vi three hidden strings 0x8; AF Worker Actor Core.vi Worker Type 0x200 -> Disabled 1;
+# AF Customer Actor Core.vi Make Order 0x280 -> 2), and a patched VI loaded executable, read back
+# as written, and kept every bit through LabVIEW's save (experiments/fp-state-measure).
+FP_DISABLED = {"false": 0x000, "true": 0x200, "grayed": 0x280}
+FP_VISIBLE = {"true": 0x000, "false": 0x008}
+FP_DISABLED_MASK = 0x280
+FP_HIDDEN_BIT = 0x008
+
+
+def fp_state_wanted(el):
+    """(hidden bits, disabled bits) an AIXML Control or Indicator asks for, None for an attribute
+    it does not carry; refuses an unknown value by name (lvai_check_aixml refuses it first)."""
+    out = []
+    for attr, table in (("visible", FP_VISIBLE), ("disabled", FP_DISABLED)):
+        v = el.get(attr)
+        if v is None:
+            out.append(None)
+        elif v not in table:
+            raise Unsupported("%s %r: %s=%r is not one of %s" % (el.tag, unescape(el.get("_name") or ""), attr, v,
+                                                                 ", ".join('"%s"' % k for k in table)))
+        else:
+            out.append(table[v])
+    return tuple(out)
+
+
+def typedef_body(holder):
+    """The BODY of a typedef holder (ddo class typeDef): the element of its own partsList that is
+    neither its label nor its annex - a DBL typedef's stdNum, partID 8010 (measured 2026-12-01)."""
+    parts = holder.find("partsList")
+    for p in (parts if parts is not None else []):
+        if p.get("class") not in (None, "label", "annex"):
+            return p
+    return None
+
+
+def _set_obj_flags(rec, mask, bits):
+    f = rec.find("objFlags")
+    if f is None:
+        if not bits:
+            return
+        # created as the record's FIRST child, where LabVIEW writes it (as the mechanical action)
+        f = ET.Element("objFlags")
+        rec.insert(0, f)
+    f.text = str((int(f.text or 0) & ~mask) | bits)
+
+
+def set_fp_state(ddo, hidden=None, disabled=None):
+    """Write the visible/disabled bits onto a control record (FP_DISABLED above): 0x8 on the
+    record itself, 0x200/0x80 on the record - or on a typedef holder's BODY, where LabVIEW's own
+    save puts them. None leaves that state as the record has it; every other bit is kept."""
+    if hidden is not None:
+        _set_obj_flags(ddo, FP_HIDDEN_BIT, hidden)
+    if disabled is not None:
+        body = typedef_body(ddo) if ddo.get("class") == "typeDef" else None
+        if body is not None:
+            # the holder's own disable bits go: LabVIEW would read them, but its save moves them
+            _set_obj_flags(ddo, FP_DISABLED_MASK, 0)
+        _set_obj_flags(body if body is not None else ddo, FP_DISABLED_MASK, disabled)
+
+
+def read_fp_state(ddo):
+    """(visible, disabled) as AIXML spells them, None for the default (visible, enabled): 0x8 on
+    the record; 0x200/0x80 on the record or, for a typedef holder, on its body - LabVIEW reads both."""
+    flags = int(ddo.findtext("objFlags") or 0)
+    dis = flags & FP_DISABLED_MASK
+    if ddo.get("class") == "typeDef":
+        body = typedef_body(ddo)
+        if body is not None:
+            dis |= int(body.findtext("objFlags") or 0) & FP_DISABLED_MASK
+    disabled = "grayed" if dis == 0x280 else "true" if dis == 0x200 else None
+    return ("false" if flags & FP_HIDDEN_BIT else None), disabled
+
+
+# A front-panel control's CAPTION, as `caption="<text>"` (a SHOWN caption, the label HIDDEN - the
+# convention vi.lib follows) and `caption="<text>" captionVisible="false"` (a hidden caption with
+# its own text, the label as it is) on Control and Indicator; NI's AIXML has neither (stripped on
+# grpc, `frontPanelStateIgnored`). Measured on LabVIEW 2026, 2026-12-01 (docs/aixml-reference.md,
+# "Caption"): a caption is a PART of the control record's partsList - class `label`, partID 82, a
+# copy of the label part (partID 16: masterPart, howGrow, image, colours, textRec with its mode)
+# with its own text and bounds, placed IMMEDIATELY BEFORE the label part (7 of 7 LabVIEW-saved
+# captions in 500 vi.lib and example VIs). Visibility is 0x8 in each part's objFlags: every SHOWN
+# caption in vi.lib has its label hidden (3 of 3, VI Server agrees). Without a caption part VI
+# Server answers Caption.Text = the label and Caption.Visible false - and READING Caption.Text
+# creates a hidden caption part equal to the label that the next save writes, so such parts are
+# noise the reader does not emit. A new part's uid comes from the composer's allocation over BOTH
+# heaps: a first hand-made one took max(front-panel uids)+1, collided with a diagram signal, and
+# LabVIEW died on load ("Insane Diagram(3) in BDHP", DAbort). The box sits at the label's top-left,
+# the label's height, as wide as the text (the panel label's own width rule). On a TYPEDEF holder a
+# caption box reaching beyond the HOLDER's bounds is "Insane Type Definition(102) ... {graphics}"
+# on load, so the holder's bounds grow to contain it (measured: the same VI with the holder grown
+# loaded and read clean); an ordinary control keeps its bounds, as LabVIEW's own save does.
+CAPTION_PART_ID = "82"
+LABEL_PART_ID = "16"
+CAPTION_VISIBLE = ("true", "false")
+CAPTION_PAD = 4          # Composer.FP_LABEL_PAD: a panel label's text advances + 4 px
+
+
+def _label_parts(ddo):
+    """(label part, caption part) of a control record - for a typedef the HOLDER's own parts."""
+    parts = ddo.find("partsList")
+    lab = cap = None
+    for p in (parts if parts is not None else []):
+        if p.get("class") == "label" and p.findtext("partID") == LABEL_PART_ID:
+            lab = lab if lab is not None else p
+        elif p.get("class") == "label" and p.findtext("partID") == CAPTION_PART_ID:
+            cap = cap if cap is not None else p
+    return lab, cap
+
+
+def caption_wanted(el):
+    """(text, shown) an AIXML Control or Indicator asks for, None without `caption`. Refuses an
+    empty caption, an unknown captionVisible and captionVisible without a caption (lvai_check_aixml
+    names them first). The text is a TEXT attribute: raw comma and colon, \\XX read as a description."""
+    text, vis = el.get("caption"), el.get("captionVisible")
+    name = unescape(el.get("_name") or "")
+    if vis is not None and vis not in CAPTION_VISIBLE:
+        raise Unsupported('%s %r: captionVisible=%r is not "true" or "false"' % (el.tag, name, vis))
+    if text is None:
+        if vis is not None:
+            raise Unsupported("%s %r: captionVisible=%r without caption= - give the caption's text"
+                              % (el.tag, name, vis))
+        return None
+    text = unescape(text)
+    if not text:
+        raise Unsupported('%s %r: caption="" - a caption needs text; omit caption= for none' % (el.tag, name))
+    return text, vis != "false"
+
+
+def _set_flag(part, bit, on):
+    f = part.find("objFlags")
+    if f is None:
+        f = ET.Element("objFlags")
+        part.insert(0, f)
+    f.text = str((int(f.text or 0) & ~bit) | (bit if on else 0))
+
+
+def set_caption(ddo, text, shown, alloc):
+    """Give a control record a caption part (CAPTION_PART_ID above): a copy of its label part with
+    partID 82, a uid from `alloc` (the composer's, unique over both heaps), its own text and box,
+    inserted just before the label. Shown: the caption without 0x8 and the label with it; hidden:
+    the caption with 0x8 and the label untouched. An existing caption part is reused."""
+    parts = ddo.find("partsList")
+    lab, cap = _label_parts(ddo)
+    if lab is None or parts is None:
+        raise Unsupported("caption %r: the control has no label part to copy" % text)
+    if cap is None:
+        cap = copy.deepcopy(lab)
+        cap.set("uid", str(alloc()))
+        cap.find("partID").text = CAPTION_PART_ID
+        parts.insert(list(parts).index(lab), cap)
+        parts.set("elements", str(len(list(parts))))
+    tr = cap.find("textRec")
+    txt = tr.find("text")
+    if txt is None:
+        txt = ET.Element("text")
+        tr.insert(1, txt)
+    txt.text = '"%s"' % lv_text(text)
+    lb = lab.findtext("bounds")
+    if lb:
+        t, l, b, _ = lvheap.parse_bounds(lb)
+        w = int(-(-text_width(text) // 1)) + CAPTION_PAD
+        cap.find("bounds").text = lvheap.fmt_bounds((t, l, b, l + w))
+        ob = ddo.find("bounds")
+        if ddo.get("class") == "typeDef" and ob is not None:
+            # a typedef holder must CONTAIN its caption, or LabVIEW logs it insane ({graphics})
+            o = lvheap.parse_bounds(ob.text)
+            ob.text = lvheap.fmt_bounds((o[0], o[1], max(o[2], o[0] + b), max(o[3], o[1] + l + w)))
+    _set_flag(cap, FP_HIDDEN_BIT, not shown)
+    if shown:
+        _set_flag(lab, FP_HIDDEN_BIT, True)
+
+
+def read_caption(ddo, label):
+    """(caption, captionVisible) as AIXML spells them, None for none: a SHOWN caption part gives
+    its text; a HIDDEN one only when its text differs from the label (`label`) - a hidden caption
+    equal to the label is what reading Caption.Text through VI Server leaves behind, noise."""
+    _, cap = _label_parts(ddo)
+    if cap is None:
+        return None, None
+    t = cap.findtext("textRec/text")
+    if t and len(t) > 1 and t.startswith('"') and t.endswith('"'):
+        t = t[1:-1]
+    text = "" if t in (None, "[NULL]") else lvheap.pylv_to_text(t.replace("&#x00;", ""))
+    if not text:
+        return None, None
+    if not int(cap.findtext("objFlags") or 0) & FP_HIDDEN_BIT:
+        return text, None
+    return (text, "false") if text != label else (None, None)
+
+
+# A numeric control's DISPLAY FORMAT, as `format="%.2f"` on a Control or Indicator; NI's AIXML has
+# no such attribute (stripped on grpc, `frontPanelStateIgnored`). Measured on LabVIEW 2026,
+# 2026-12-01 (docs/aixml-reference.md, "Display format"): the whole Display Format is ONE string,
+# the `<format>` of the number-label part (class numLabel, partID 10) in the control record's
+# partsList - for a typedef instance in its BODY's partsList (typedef_body). VI Server's
+# `Numeric Text.Format String` equals the file's string on every top-level numeric compared (16
+# VIs), and Format/Precision are derived from it (%.2f -> 0/2, %.2p -> 8/2 SI, %#.3g -> 9/3; text
+# around the conversion such as `%.1f VA` is kept and maps onto neither). Strings patched in -
+# %.2f, %.2p, %.1f VA, %#.3g, and %.3f, %_4g on typedef instances - loaded as written and LabVIEW's
+# own save kept every one, no line in its log. 602 numerics in 232 vi.lib/example VIs carry 21
+# distinct strings (%.0f 208, %#_g 135, %d 133, %#.6g 45, ...). Without `format` the composer
+# keeps what it always wrote (adapt_numeric): %.0f for an integer, %#_g for floating point - the
+# reader leaves exactly those out, so a plain export stays clean.
+# Only a plain numeric (record class stdNum) of a real type takes it: an integer, single, double,
+# extended, or a floating-point number with a unit. Complex, fixed-point, enums, rings, slides and
+# knobs carry number labels of their own that were NOT measured, and are refused by name.
+FORMAT_INT_TYPES = ("NumInt8", "NumInt16", "NumInt32", "NumInt64",
+                    "NumUInt8", "NumUInt16", "NumUInt32", "NumUInt64")
+FORMAT_FLOAT_TYPES = ("NumFloat32", "NumFloat64", "NumFloatExt")
+FORMAT_DEFAULTS = {"int": "%.0f", "float": "%#_g"}
+# a conversion LabVIEW's numeric format takes: flags, width, precision, then f e g d x o b u p - or
+# a time format %<...>. Searched, not matched whole: LabVIEW keeps free text around it (`%.1f VA`)
+FORMAT_CONVERSION = re.compile(r"%(?:<|[-+#0 ^_]*\d*(?:[._]\d+)?[fegdxobup])", re.IGNORECASE)
+NUM_LABEL_PART_ID = "10"
+
+
+def format_kind(tree):
+    """"int" or "float" for a type that takes `format=`, None otherwise (a typedef by what it wraps)."""
+    tree = typedef_inner(tree)
+    t = (tree.get("Type") or "") if tree is not None else ""
+    if t.startswith("Unit"):
+        if tree.find("EnumLabel") is not None:
+            return None         # an enum: a ring's number label, not measured
+        t = "Num" + t[4:]
+    return "int" if t in FORMAT_INT_TYPES else "float" if t in FORMAT_FLOAT_TYPES else None
+
+
+def format_problem(fmt):
+    """Why a format string is refused, None when it is taken. Deliberately minimal: a conversion
+    must be in it, anything around it is LabVIEW's business."""
+    if fmt == "":
+        return 'format="" - a display format needs a conversion such as %.2f; omit format= for the default'
+    if not FORMAT_CONVERSION.search(fmt):
+        return ("format=%r has no numeric conversion - it needs %% plus one of f e g d x o b u p "
+                "(%%.2f, %%#.3g, %%x, %%.2p ...) or a time format %%<...>" % fmt)
+    return None
+
+
+def format_wanted(el, tree):
+    """The display format string an AIXML Control or Indicator asks for, None without `format`.
+    Refuses an empty or conversion-less string and a type that has none (lvai_check_aixml names
+    both first). A TEXT attribute: raw comma and colon, \\XX read as in a description."""
+    fmt = el.get("format")
+    if fmt is None:
+        return None
+    fmt = unescape(fmt)
+    name = unescape(el.get("_name") or "")
+    bad = format_problem(fmt)
+    if bad:
+        raise Unsupported("%s %r: %s" % (el.tag, name, bad))
+    if format_kind(tree) is None:
+        raise Unsupported("%s %r: format= is for a numeric control (integer, single, double, extended) - "
+                          "a %s has no display format the composer writes" % (el.tag, name, el.get("type")))
+    return fmt
+
+
+def _num_label(ddo):
+    """The number-label part of a plain numeric record (or a typedef holder's stdNum body), None
+    for any other record."""
+    owner = typedef_body(ddo) if ddo.get("class") == "typeDef" else ddo
+    if owner is None or owner.get("class") != "stdNum":
+        return None
+    parts = owner.find("partsList")
+    return next((p for p in (parts if parts is not None else [])
+                 if p.get("class") == "numLabel" and p.findtext("partID") == NUM_LABEL_PART_ID), None)
+
+
+def set_format(ddo, fmt, name=""):
+    """Write a display format string into a numeric record's number label (FORMAT_DEFAULTS above)."""
+    nl = _num_label(ddo)
+    if nl is None:
+        raise Unsupported("%r: format= needs a plain numeric control - this one is a %s, whose display "
+                          "format is not measured (a slide, knob or ring)" % (name, ddo.get("class")))
+    f = nl.find("format")
+    if f is None:
+        f = ET.SubElement(nl, "format")
+    f.text = '"%s"' % lv_text(fmt)
+
+
+def read_format(ddo, tree):
+    """The display format as AIXML spells it, None for none: only for a type format_wanted takes,
+    and only when it differs from what the composer writes without one (FORMAT_DEFAULTS)."""
+    kind = format_kind(tree)
+    nl = _num_label(ddo) if kind else None
+    if nl is None:
+        return None
+    t = nl.findtext("format")
+    if t and len(t) > 1 and t.startswith('"') and t.endswith('"'):
+        t = t[1:-1]
+    text = "" if t in (None, "[NULL]") else lvheap.pylv_to_text(t)
+    # a string the composer would refuse is left out: a regeneration then falls back to the default
+    # instead of failing whole
+    return None if not text or text == FORMAT_DEFAULTS[kind] or format_problem(text) else text
+
 COMBO_BOX_STYLES = ("Combo Box", "ComboBox")
 IMAGE_DISPLAY_STYLES = {
     "Image Display": "Image Display.ctl",
@@ -682,6 +1152,14 @@ def refnum_type(inner, plain_class=False):
         p = os.path.join(OWN_PARTS, "class-ids-learned.json")
         learned = json.load(open(p, encoding="utf-8")).get("classes", {}) if os.path.exists(p) else {}
         flags = next((f for f, c in learned.items() if c == inner), None)
+        if flags is None and inner == "UDClassInst":
+            # a CLASS OBJECT whose class nothing named - inside a cluster above all, where no
+            # class= reaches it. It composes once named; "not composable yet" sent an author of
+            # the 2026-11-30 integration test looking for a missing feature
+            raise Unsupported("type 'ref{UDClassInst}': a class object needs its class named - class=\"X.lvclass\" "
+                              "(or the .lvclass path) on a Control, Indicator or Constant of that type, or after "
+                              "</VI> <?lvmcp classes uid=\"<uid>\" names=\"X.lvclass\"?> with one name per "
+                              "ref{UDClassInst} in the type, in order (a class inside a cluster needs the trailer)")
         if flags is None:
             raise Unsupported("type 'ref{%s}' is not composable yet" % inner)
         row = ("0x%04X" % int(flags, 16), "")
@@ -1320,8 +1798,11 @@ def unescape(s):
 # Heap classes read and composed as primitives. The Network Streams' Write/Read Single Element
 # nodes are sharedVariableDynamicWrite/Read: a resource ID in hex (SharedVariableDynamicResID 5CF6
 # = 23798, beside the stream prims 23794-23811) and each input's slot as a hex terminal_ID where a
-# prim writes a decimal parmIndex (issue #96, 2026-10-21).
-PRIM_CLASSES = ("prim", "sharedVariableDynamicRead", "sharedVariableDynamicWrite")
+# prim writes a decimal parmIndex (issue #96, 2026-10-21). The Shared Variable API's Open Variable
+# Connection is the same kind of node, sharedVariableDynamicOpen with ResID 5CE3 = 23779; Read
+# Variable is sharedVariableDynamicRead 5CE5 (request of 2026-11-28, point 6; parts cut from NI's
+# `Shared Variable Client - Variable API.vi`, 2026-11-29).
+PRIM_CLASSES = ("prim", "sharedVariableDynamicRead", "sharedVariableDynamicWrite", "sharedVariableDynamicOpen")
 
 
 def tag_class(tree, node_name=None):
@@ -1562,9 +2043,11 @@ def parse_literal(s):
     item is written in double quotes and taken verbatim (`["a,b",c]` is two strings)."""
     if isinstance(s, Verbatim):
         return s
-    s = (s or "").strip()
-    if not s.startswith("["):
-        return s
+    # a SCALAR keeps its spaces - `[ Close? ,1]` composed "Close?" until 2026-11-29 while the run
+    # tool (ComValues.Literal) kept " Close? "; numbers, booleans and enums strip for themselves
+    if not (s or "").strip().startswith("["):
+        return s or ""
+    s = s.strip()
     if not s.endswith("]"):
         raise Unsupported("literal %r opens a list it never closes" % s)
     inner = s[1:-1]
@@ -1595,7 +2078,7 @@ def _flat(tree, value):
     if t == "Cluster":
         vals = parse_literal(value) if isinstance(value, str) else value
         if not isinstance(vals, list):
-            if vals not in ("", "0"):   # `0`: the reader's default for a cluster until 2026-10
+            if vals.strip() not in ("", "0"):   # `0`: the reader's default for a cluster until 2026-10
                 raise _bad_literal(tree, value, "a cluster is written [field,field,...]")
             vals = []
         fs = fields(tree)
@@ -1605,7 +2088,7 @@ def _flat(tree, value):
     if t == "Array":
         vals = parse_literal(value) if isinstance(value, str) else value
         if not isinstance(vals, list):
-            if vals not in ("", "0"):   # `0`: as for a cluster, the reader's old default
+            if vals.strip() not in ("", "0"):   # `0`: as for a cluster, the reader's old default
                 raise _bad_literal(tree, value, "an array is written [item,item,...]")
             vals = []
         ndims = len(tree.findall("Dimension"))
@@ -1636,6 +2119,8 @@ def _flat(tree, value):
     if t in ENUM_BASE.values():
         labels = [e.text for e in tree.findall("EnumLabel")]
         v = _text(value or "0")
+        if v not in labels:
+            v = v.strip()
         idx = labels.index(v) if v in labels else int(float(v or 0))
         return struct.pack(INT_FMT["Num" + t[4:]], idx).hex().upper()
     return _const_value(tree, value)
@@ -1754,6 +2239,46 @@ def _int_literal(value):
         return int(float(v or 0))
 
 
+LV_EPOCH = None  # 1904-01-01T00:00:00Z, set on first use
+
+
+def timestamp_hex(text, tree=None):
+    """A LabVIEW timestamp literal -> its 16 flattened bytes: int64 whole seconds since
+    1904-01-01 00:00:00 UTC, then uint64 fractions of a second (2^-64). The literal is ISO 8601 -
+    `2026-11-29T12:34:56.789Z`, an offset `+01:00`, no offset read as UTC - or a plain number of
+    LabVIEW seconds (`3847000000.5`); empty is zero, LabVIEW's empty timestamp. Microsecond
+    precision from ISO, exact decimal fractions from a number. Measured 2026-11-29: written,
+    run, read back by LabVIEW (docs/aixml-reference.md, "Timestamp literals")."""
+    import datetime
+    import decimal
+    global LV_EPOCH
+    if LV_EPOCH is None:
+        LV_EPOCH = datetime.datetime(1904, 1, 1, tzinfo=datetime.timezone.utc)
+    s = (text or "").strip()
+    if not s:
+        return "00" * 16
+    try:
+        total = decimal.Decimal(s)
+        if not total.is_finite():
+            raise decimal.InvalidOperation
+    except decimal.InvalidOperation:
+        try:
+            dt = datetime.datetime.fromisoformat(s.replace("z", "Z"))
+        except ValueError:
+            raise _bad_literal(tree if tree is not None else ET.Element("TypeDesc", {"Type": "MeasureData"}), text,
+                               "a timestamp is ISO 8601 (2026-11-29T12:34:56.789Z) or LabVIEW seconds "
+                               "since 1904 (3847000000.5)")
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        micros = (dt - LV_EPOCH) // datetime.timedelta(microseconds=1)
+        total = decimal.Decimal(micros) / decimal.Decimal(1000000)
+    whole = int(total.to_integral_value(rounding=decimal.ROUND_FLOOR))
+    frac = int(((total - whole) * (1 << 64)).to_integral_value(rounding=decimal.ROUND_HALF_EVEN))
+    if frac >= 1 << 64:
+        whole, frac = whole + 1, 0
+    return struct.pack(">qQ", whole, frac).hex().upper()
+
+
 def _const_value(tree, value):
     t = tree.get("Type")
     if t in ("Cluster", "Array", "Map", "Set") or t in ENUM_BASE.values():
@@ -1792,8 +2317,9 @@ def _const_value(tree, value):
         re_, im = _complex(value)
         return _quad(re_) + _quad(im)
     if t == "MeasureData" and tree.get("Flavor") == "TimeStamp":
-        # AIXML cannot carry a timestamp literal (LabVIEW's own converter discards it): zero
-        return "00" * 16
+        # a TIMESTAMP literal - OUR extension (request of 2026-11-28, point 7; NI's converter
+        # discards any value): ISO 8601 or LabVIEW's seconds since 1904, empty is zero
+        return timestamp_hex(_text(value), tree)
     if t == "Path":
         v = _text(value)
         if not v:
@@ -2982,9 +3508,10 @@ class Composer:
                 raise Unsupported("%s %r: style %r needs type ref{GenClassTagFlatten.IMAQImage.IMAQImage}, not %s"
                                   % (el.tag, name, style, aixml_type))
             self.report.append("imageDisplay %s|%s" % (name, IMAGE_DISPLAY_STYLES[style]))
-        elif style == "latched" and (is_ind or tree.get("Type") != "Boolean"):
-            raise Unsupported("%s %r: style latched on a %s %s" % (el.tag, name, "indicator" if is_ind else "control", tree.get("Type")))
-        elif style not in (None, "", "latched"):
+        elif style in MECHANICAL_ACTIONS and (is_ind or tree.get("Type") != "Boolean"):
+            raise Unsupported("%s %r: style %s (a mechanical action) on a %s %s"
+                              % (el.tag, name, style, "indicator" if is_ind else "control", tree.get("Type")))
+        elif style not in (None, "") and style not in MECHANICAL_ACTIONS:
             self.report.append("style %r of %r not composed - shown as a plain %s" % (style, name, tree.get("Type")))
             self._note_degraded(name, style, tree)
         xctl = getattr(self, "xcontrol_given", {}).get(el.get("uid"))
@@ -3038,18 +3565,28 @@ class Composer:
             self._set_ring(ddo, tree, items or "", el.get("values"))
         elif force == "stdComboBox":
             self._set_combo_box(ddo, items or "")
-        if style == "latched":
-            # mechanical action: bit 0x20000 of the boolean's ddo objFlags, as NI's converter
-            # writes "latched" (NI's own Stop buttons carry 0x60000, which the reader also
-            # reads as latched)
+        if style in MECHANICAL_ACTIONS:
+            # mechanical action: bits 16-18 of the boolean's ddo objFlags (MECHANICAL_ACTIONS);
+            # "latched" is NI's spelling of 0x20000, what NI's converter writes
             f = ddo.find("objFlags")
             if f is None:
                 f = ET.Element("objFlags")
                 ddo.insert(0, f)
-            f.text = str(int(f.text or 0) | 0x20000)
+            f.text = str((int(f.text or 0) & ~MECHANICAL_ACTION_MASK) | MECHANICAL_ACTIONS[style])
+        # visible= / disabled=: the control record's own objFlags (FP_DISABLED says where)
+        set_fp_state(ddo, *fp_state_wanted(el))
+        # format=: the number label's format string (FORMAT_DEFAULTS says where), over the default
+        # adapt_numeric wrote
+        fmt = format_wanted(el, tree)
+        if fmt is not None:
+            set_format(ddo, fmt, name)
         old = int(ddo.get("uid"))
         ddo.set("uid", str(self.claim(el.get("uid"))))
         self.used_uids.discard(old)
+        # caption= / captionVisible=: a caption PART before the label (CAPTION_PART_ID says how)
+        cap = caption_wanted(el)
+        if cap is not None:
+            set_caption(ddo, cap[0], cap[1], self.alloc)
         self._direction(fpdco, is_ind)
         self._direction(ddo, is_ind)
         self._set_default(fpdco, tree, el.get("value"), name)
@@ -3179,6 +3716,42 @@ class Composer:
                 return t, res
         return None, res
 
+    # the casts a class constant TYPES: (node, the input the constant feeds, the output carrying its class)
+    CLASS_CASTS = {"To More Specific Class": ("target class", "specific class reference"),
+                   "Preserve Run-Time Class": ("target object", "object out")}
+
+    def _class_const_sinks(self, nets):
+        """(element, input terminal) of everything a class constant's wire reaches as ITS class:
+        through a loop tunnel or shift register, into a Case/Event frame (the structure's tunnel
+        and the frame tunnels of the same `_id`), and through a cast it is the target of."""
+        reach, todo, sinks = set(nets), list(nets), []
+        elements = self._elements
+        while todo:
+            n = todo.pop()
+            for e in elements:
+                ins = pairs(e.get("inputs"))
+                if not any(net == n for _, net in ins):
+                    continue
+                grown = []
+                if e.tag in ("Left", "Tunnel"):
+                    grown = [o for _, o in pairs(e.get("outputs")) if o]
+                    if e.tag == "Tunnel" and not grown and e.get("_id"):
+                        frames = {f.get("uid") for f in elements if f.get("uid_parent") == e.get("uid_parent")}
+                        for f in elements:
+                            if f.tag == "Tunnel" and f.get("_id") == e.get("_id") and f.get("uid_parent") in frames:
+                                grown += [o for _, o in pairs(f.get("outputs")) if o]
+                elif e.tag == "Node" and unescape(e.get("_name") or "") in self.CLASS_CASTS:
+                    target, out = self.CLASS_CASTS[unescape(e.get("_name") or "")]
+                    if any(t == target and net == n for t, net in ins):
+                        grown = [o for t, o in pairs(e.get("outputs")) if t == out and o]
+                else:
+                    sinks += [(e, t) for t, net in ins if net == n]
+                for o in grown:
+                    if o not in reach:
+                        reach.add(o)
+                        todo.append(o)
+        return sinks
+
     def add_class_const(self, el):
         """A CLASS constant. NI's export writes one as type ref{UDClassInst} and never names the
         class - so, as NI's converter does, the class is the one its wire FEEDS: the class
@@ -3193,8 +3766,29 @@ class Composer:
         name = unescape(el.get("_name") or "")
         nets = {n for _, n in pairs(el.get("outputs")) if n}
         cls_tree, res = None, None
+        # AN AUTHOR NAMES THE CLASS with class="Lib.lvlib:Probe.lvclass" (or the .lvclass path):
+        # the one way to say it when nothing downstream does - the TARGET of a To More Specific
+        # Class whose output is left unwired, an element of a Bundle (2026-11-27). It wins.
+        explicit = unescape(el.get("class") or "").strip()
+        explicit_owner = None
+        if explicit and (os.path.isabs(explicit) or "\\" in explicit or "/" in explicit):
+            explicit_owner = os.path.abspath(explicit)
+            if not os.path.isfile(explicit_owner):
+                raise Unsupported("Constant %r %s: class=%r names no .lvclass file" % (name, el.get("uid"), explicit))
+            try:
+                with open(explicit_owner, encoding="utf-8", errors="replace") as fh:
+                    lib = re.search(r'<Property Name="NI\.Lib\.ContainingLib"[^>]*>([^<]+)<', fh.read())
+            except OSError:
+                lib = None
+            explicit = ":".join(([html.unescape(lib.group(1))] if lib else []) + [os.path.basename(explicit_owner)])
+        # A class NAMED for this constant - class= or the reader's `<?lvmcp classes?>` trailer -
+        # wins over the Call it feeds: a Fast Worker object wired into Worker.lvclass:Run Job.vi
+        # is a CHILD of the terminal's class, and taking the terminal's class turned it into a
+        # Worker in silence on every export -> regenerate (integration test of 2026-11-30: Done
+        # 3 instead of 6). The Call names the class only when nothing else does.
+        named = explicit or (getattr(self, "class_names", {}).get(el.get("uid")) or [None])[0]
         for e in self._elements:
-            if e.tag != "Call" or cls_tree is not None:
+            if named or e.tag != "Call" or cls_tree is not None:
                 continue
             for tname, net in pairs(e.get("inputs")):
                 if net in nets:
@@ -3202,7 +3796,19 @@ class Composer:
                     if t is not None and t.get("RefType") == "UDClassInst":
                         cls_tree, res = t, r
                         break
-        known = (getattr(self, "class_names", {}).get(el.get("uid")) or [None])[0]
+        known = named
+        if cls_tree is None and not known:
+            # ...or the class terminal of the Call BEHIND A CAST: the constant is the `target class`
+            # of a To More Specific Class (`target object` of a Preserve Run-Time Class) and the
+            # cast's output feeds the Call - the shape of an Actor Framework message's Do.vi, where
+            # the constant also passes a Case Structure's tunnel on the way (2026-11-27)
+            for e, tname in self._class_const_sinks(nets):
+                if e.tag != "Call":
+                    continue
+                t, r = self._callee_terminal(e, tname)
+                if t is not None and t.get("RefType") == "UDClassInst" and r and r.get("owner"):
+                    cls_tree, res = lvheap.strip_label(copy.deepcopy(t)), r
+                    break
         if (cls_tree is None or not res or not res.get("owner")) and not known:
             # ...or the class a CLASS PROPERTY NODE it feeds names, type="{Auto.lvclass}" (#153)
             # ...also through a shift register or a tunnel on the way: a class wire seeded on a
@@ -3226,13 +3832,30 @@ class Composer:
             parts = known.split(":")
             if self.resolver is None:
                 self.resolver = resolve.Resolver()
-            owners = self.resolver._owner_files(parts[-1], self.search_dirs)
+            owners = [explicit_owner] if explicit_owner else self.resolver._owner_files(parts[-1], self.search_dirs)
             if owners:
                 cls_tree = class_ref_type(known)
                 res = {"owner": owners[0], "lib_ref": self.resolver.ref(owners[0], getattr(self, "caller_file", None))}
+            elif explicit:
+                raise Unsupported("Constant %r %s: class=%r - no such .lvclass in the installation or near "
+                                  "the VI; write the .lvclass path instead" % (name, el.get("uid"), explicit))
+        if (cls_tree is None or not res or not res.get("owner")) and named and not explicit:
+            # the trailer named a class this composer cannot find: the Call it feeds, as before
+            for e in self._elements:
+                if e.tag != "Call" or (cls_tree is not None and res and res.get("owner")):
+                    continue
+                for tname, net in pairs(e.get("inputs")):
+                    if net in nets:
+                        t, r = self._callee_terminal(e, tname)
+                        if t is not None and t.get("RefType") == "UDClassInst":
+                            cls_tree, res = t, r
+                            break
         if cls_tree is None or not res or not res.get("owner"):
             raise Unsupported("Constant %r %s: a class constant (ref{UDClassInst}) must feed a "
-                              "class terminal of a Call, which names its class" % (name, el.get("uid")))
+                              "class terminal of a Call, which names its class - directly or through a "
+                              "To More Specific Class / Preserve Run-Time Class whose output feeds one. "
+                              "Otherwise name it on the constant: class=\"Lib.lvlib:Name.lvclass\" or "
+                              "class=\"<path to the .lvclass>\"" % (name, el.get("uid")))
         # A CLASS INSIDE A LIBRARY is its whole qualified name - `Heater.lvlib`, `Heater.lvclass` -
         # in the value (one Pascal string each, as below) AND in every link record. Read off
         # LabVIEW's own saves of two VIs holding a Heater.lvlib:Heater.lvclass constant
@@ -5775,8 +6398,15 @@ class Composer:
         tree = self.net_type.get(ins.get("initializer"))
         if tree is None:
             tree = self.net_type.get(ins.get("next value"))
+        if tree is None and el.get("uid") in getattr(self, "sr_given", {}):
+            # an UNINITIALIZED node whose next value is computed FROM its previous value (the
+            # functional-global pattern) cannot be typed from its wires - the cycle - so it takes
+            # the shift register's `srtype` hint after </VI> (request of 2026-11-28, point 8)
+            tree = type_tree(self.sr_given[el.get("uid")])
         if tree is None:
-            raise Unsupported("Feedback Node %s: its type is not known (wire its initializer)" % el.get("uid"))
+            raise Unsupported("Feedback Node %s: its type is not known - wire its initializer, or for an "
+                              "uninitialized one write <?lvmcp srtype uid=\"%s\" type=\"...\"?> after </VI>"
+                              % (el.get("uid"), el.get("uid")))
         diag = self.diag_of(el)
         wrap, _, src = self.instantiate("node/feedback")
         hidden, slave = list(wrap)
@@ -8443,6 +9073,13 @@ class Composer:
                        call_parent=2 if link.get("call_parent") else 0)
             for owner, c in self.class_consts.items():
                 record(bdhp, "FPPI", owner, self._lit(b"\x07\x00"), 0, zero, cache=c["uids"])
+            # a class on the FRONT PANEL: FPPI in LIfp naming the udClassDDO objects, and NO DDPI -
+            # LabVIEW 2026's Save for Previous to 25.0 of a VI with a class control and indicator
+            # (2026-11-30, issue #169). Without it every class control "refers to a missing
+            # LabVIEW class"; until that day this branch returned before writing any LIfp link.
+            fphp = self.main.find("LIfp/Section/FPHP")
+            for owner, c in fp_classes.items():
+                record(fphp, "FPPI", owner, self._lit(b"\x07\x00"), 0, zero, cache=c["fp"])
             return
         for i, owner in enumerate(classes):
             record(lvin, "VIPI", owner, self._lit(b"\x07\x00"), 0, zero, at=i)
@@ -8534,6 +9171,30 @@ class Composer:
                     retype(ot, odecl.get("Label") or oname)
                     if onet:
                         self.net_type[onet] = copy.deepcopy(wired)
+
+    def _explicit_class_names(self, el):
+        """class="Lib.lvlib:X.lvclass" (or the .lvclass's path) on a Control or Indicator: the
+        class of every ref{UDClassInst} in its type, as the <?lvmcp classes?> trailer names them -
+        so a class method is authored without a trailer (2026-11-29; a Constant took class= since
+        2026-11-27). A path's folder is searched for the class, its library read from the file."""
+        explicit = unescape(el.get("class") or "").strip()
+        if not explicit:
+            return []
+        if os.path.isabs(explicit) or "\\" in explicit or "/" in explicit:
+            owner = os.path.abspath(explicit)
+            if not os.path.isfile(owner):
+                raise Unsupported("%s %r %s: class=%r names no .lvclass file"
+                                  % (el.tag, el.get("_name"), el.get("uid"), explicit))
+            try:
+                with open(owner, encoding="utf-8", errors="replace") as fh:
+                    lib = re.search(r'<Property Name="NI\.Lib\.ContainingLib"[^>]*>([^<]+)<', fh.read())
+            except OSError:
+                lib = None
+            folder = os.path.dirname(owner)
+            if folder not in self.search_dirs:
+                self.search_dirs.append(folder)
+            explicit = ":".join(([html.unescape(lib.group(1))] if lib else []) + [os.path.basename(owner)])
+        return [explicit] * max(1, (el.get("type") or "").count("UDClassInst"))
 
     def _fp_class_links(self):
         """owner .lvclass -> {qual, lib_ref, fp: [udClassDDO uids], dd: [control ddo uids]} for
@@ -9708,7 +10369,7 @@ class Composer:
             # shape of NI's Set Busy Cursor.vi and Manage DataPlugins.vi, all latched (2026-10-10).
             # A String's and a Path's have nothing inside either way
             ref = control_ref_type(ct, style=getattr(self, "graph_styles", {}).get(ctl))
-            if (ctl_el.get("style") or "") == "latched":
+            if MECHANICAL_ACTIONS.get(ctl_el.get("style") or "", 0) & 0x20000:
                 for c in fields(ref):
                     ref.remove(c)
             ref.set("Label", "CtlRef")
@@ -10942,9 +11603,10 @@ class Composer:
     def add_shiftreg(self, el, loop_el):
         """AIXML <ShiftReg><Left/><Right/></ShiftReg> onto the harvested four-terminal group:
         Left takes the initializer OUTSIDE and supplies the previous value INSIDE; Right
-        collects the next value INSIDE and delivers the final one OUTSIDE. Only an
-        INITIALIZED register is composed - an uninitialized one takes its type from the inner
-        diagram, a cycle this composer does not resolve."""
+        collects the next value INSIDE and delivers the final one OUTSIDE. An UNINITIALIZED
+        register (the functional-global pattern) is composed too: typed by an `srtype` hint
+        after </VI>, or - a single one - by the net wired into its Right side. A field report of
+        2026-11-28 still read this docstring's old "only an initialized register" as the rule."""
         left = next((c for c in el if isinstance(c.tag, str) and c.tag == "Left"), None)
         right = next((c for c in el if isinstance(c.tag, str) and c.tag == "Right"), None)
         init = [n for _, n in pairs(left.get("inputs"))] if left is not None else []
@@ -10967,7 +11629,10 @@ class Composer:
             # Synchronization examples, which keep a property read in one (2026-10-30)
             tree = unlabel(next(self.net_type[n] for _, n in pairs(right.get("inputs")) if n in self.net_type))
         elif not init or init[0] is None or init[0] not in self.net_type:
-            raise Unsupported("ShiftReg %s: only an initialized register is composable" % el.get("uid"))
+            raise Unsupported("ShiftReg %s: an uninitialized register needs a type - wire the value it "
+                              "is given each iteration into its Right side (one register), or write "
+                              "<?lvmcp srtype uid=\"%s\" type=\"...\"?> after </VI> (a stacked one)"
+                              % (el.get("uid"), el.get("uid")))
         else:
             tree = self.net_type[init[0]]
         loop, inner, parent = next(x for x in self.loops if x[1].owner is loop_el)
@@ -11954,6 +12619,18 @@ class Composer:
         me = re.search(r'<\?lvmcp\s+exec\s+([^?]*)\?>', tail[1]) if len(tail) == 2 else None
         if me:
             self.exec_given = dict(re.findall(r'(\w+)="([^"]*)"', me.group(1)))
+        # the front panel WINDOW BEHAVIOR (`<?lvmcp window behavior="modal"?>`) - AIXML has none
+        # and the panel WINDOW's place, size and scroll bars in the same trailer (left= top= width=
+        # height= scrollBars=, VI Server's Panel Bounds; set_panel_window)
+        self.window_behavior, self.window_geometry = None, {}
+        for mw in re.finditer(r'<\?lvmcp\s+window\s+([^?]*)\?>', tail[1] if len(tail) == 2 else ""):
+            body = mw.group(1)
+            attrs = dict(re.findall(r'(\w+)="([^"]*)"', body))
+            if re.sub(r'\w+="[^"]*"', "", body).strip():
+                raise Unsupported("<?lvmcp window %s?>: write every setting as key=\"value\"" % body.strip())
+            wb, geo = parse_window_trailer(attrs)
+            self.window_behavior = wb or self.window_behavior
+            self.window_geometry.update(geo)
         self._inline_xnodes(vi, tail[1] if len(tail) == 2 else "")
         self.class_names = {}
         for mc in re.finditer(r'<\?lvmcp\s+classes\s+uid="([^"]*)"\s+names="([^"]*)"\s*\?>', tail[1] if len(tail) == 2 else ""):
@@ -12110,7 +12787,7 @@ class Composer:
                     case_halves.setdefault((p.get("uid_parent"), e.get("_id")), {})[p.get("uid")] = e
         row = {"Control": 0, "Indicator": 0}
         for el in [e for e in elements if e.tag in ("Control", "Indicator")]:
-            _CLASS_CTX["names"] = self.class_names.get(el.get("uid"), [])
+            _CLASS_CTX["names"] = self.class_names.get(el.get("uid")) or self._explicit_class_names(el)
             _XCTL_CTX["items"] = self.xctl_items.get(el.get("uid"), [])
             self.add_fp(el, row[el.tag])
             row[el.tag] += 1
@@ -12724,6 +13401,11 @@ class Composer:
             of = pane.find("objFlags")
             if of is not None:
                 of.text = str(int(of.text) & ~0x4)
+        if getattr(self, "window_geometry", None):
+            # the panel window as the trailer asks - after the facade's pane, which it may override
+            win = set_panel_window(self.fp, self.main, self.window_geometry)
+            self.report.append("panel window left %(left)d top %(top)d width %(width)d height %(height)d "
+                               "scrollBars %(scrollBars)s" % win)
         fit_heap_text(self.fp)
         fit_heap_text(self.bd)
         ET.ElementTree(self.fp).write(os.path.join(out_dir, base + "_FPHb.xml"),
@@ -12745,6 +13427,10 @@ class Composer:
                 exe.set(k, v)
             elif ins is not None and k == "InStBit4":
                 ins.set(k, v)
+        w12 = m.find("LVSR/Section/Flags12")
+        if getattr(self, "window_behavior", None) and w12 is not None:
+            for k, v in WINDOW_BEHAVIORS[self.window_behavior].items():
+                w12.set(k, v)
         m.find("RTSG/Section/Guid").text = "%032x" % random.getrandbits(128)
         m.find("LVSR/Section/Instrument").set("Signature", "%032x" % random.getrandbits(128))
         if getattr(self, "class_member_of", None):
@@ -12932,9 +13618,13 @@ def main(argv):
     target = None
     default_pane = None
     validating = False
+    rebuild_timeout = 120
     i = 0
     while i < len(argv):
-        if argv[i] == "--parts":
+        if argv[i] == "--rebuild-timeout":
+            # seconds for pylabview's rebuild: the server's budget for the call, minus a margin
+            rebuild_timeout = max(30, int(argv[i + 1])); i += 2
+        elif argv[i] == "--parts":
             parts = argv[i + 1]; i += 2
         elif argv[i] == "--lv-version":
             # the LabVIEW major version to write for (25 for 2025); the skeleton's own otherwise
@@ -12975,7 +13665,7 @@ def main(argv):
         main_xml = c.write(bdir, base)
         if target is not None:
             retarget_version(bdir, base, target)
-        lvheap.rebuild(main_xml, out_vi)
+        lvheap.rebuild(main_xml, out_vi, timeout=rebuild_timeout)
     finally:
         if not keep:
             shutil.rmtree(bdir, ignore_errors=True)

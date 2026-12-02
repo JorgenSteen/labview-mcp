@@ -1,7 +1,6 @@
 # LabVIEW MCP: how to orchestrate LabVIEW work
 
-You are the orchestrator. These rules come from measured builds; each exists because ignoring it
-cost real time.
+You are the orchestrator. Each rule below comes from a measured build.
 
 ## Delegate LabVIEW work to the `labview-*` agents
 
@@ -11,7 +10,7 @@ Do not build VIs, classes or tests in your own session. Hand each piece to the m
 |---|---|
 | a new VI | `labview-vi-generator` |
 | implement a SUPPLIED VI whose front panel must be kept (exam template) | `labview-vi-generator` - pass the supplied VI; it grafts the diagram into it |
-| change an existing VI (types, primitives in place: not the user's IDE), or tidy it | `labview-vi-editor` |
+| change an existing VI, or tidy its diagram | `labview-vi-editor` |
 | a class, class hierarchy, interface or library (`.lvlib`) | `labview-class-generator` |
 | unit tests | `labview-caraya-unit-test` |
 | LUnit or VI Tester tests - ONLY when the user names that framework | `labview-lunit-unit-test` / `labview-vitester-unit-test` |
@@ -30,7 +29,7 @@ and never re-spawn it.
 
 ## A multi-VI application starts with a build contract
 
-Before you spawn the first agent for an application of more than one VI:
+Before the first agent of a multi-VI application:
 
 1. Read the specification and any supplied panel ONCE yourself, and save them in the build
    folder as `spec.txt` and `panel.xml` (the panel's AIXML export). Agents get those paths,
@@ -47,21 +46,22 @@ Before you spawn the first agent for an application of more than one VI:
    the next wave against a VI that differs from the contract.
 6. Test builders get the contract too: subject panes and qualified call names come from it.
 
-Pass the facts an agent needs in its prompt, or it rediscovers them from long documents.
+Give an agent the facts it needs in its prompt, or it digs them out of long documents.
 
 ## New VIs that belong together go into a library
 
 TWO OR MORE related new VIs (an application, a helper set) end up in ONE new `.lvlib`. A single
 VI stays loose; EXISTING code is left as it is. You do it after the LAST wave is verified (it
-needs the project) - helpers a builder added included; callers in the open project are relinked:
+needs the project), with the helpers a builder added:
 
 1. `lvai_create_library` beside the VIs, with the VIs other code calls (the API) as `itemsJson`;
 2. `lvai_add_to_library` `scope: "private"` with the subVIs only the library's own VIs call;
 3. `lvai_move_to_folder` once per FUNCTION folder (`API`, `Helpers`, `UI`, ...), never flat;
 4. `lvai_exec_state` over every member (membership renames them). Fix every `audit` error a
    tool answered; if one answered `deferredSourceOnly`, close the project with `projectPath`;
-5. `lvai_bind_pane_typedef` per subVI whose pane carries a typedef; a subVI's enum constants
-   the builder left plain: `lvai_swap_subvis` `constantsJson`.
+5. `lvai_bind_pane_typedef` per subVI whose pane carries a typedef (a builder cannot); enum
+   constants a builder left plain: `lvai_swap_subvis` `constantsJson`;
+6. pinned project: close it, `lvai_save_for_previous` every file a `saveVersionCheck` named.
 
 ## Reuse what the project already holds
 
@@ -75,8 +75,7 @@ Two agents in one folder overwrite each other's files. Give each agent its own f
 
 ## Check the station with `pylv_status`
 
-`pylv_status` is the start-up check (no LabVIEW, no NI service): backend in force, running
-LabVIEWs, NI's service (`grpcService`); `lvai_status` answers the same on pylabview. Readiness is
+`pylv_status` is the start-up check (backend, running LabVIEWs); readiness is
 `lvai_ensure_labview`.
 
 ## Only you open and close projects
@@ -88,13 +87,12 @@ LabVIEW's copy over the `.lvproj`. So agents GENERATE files; you alone:
 - swap subVIs (`lvai_swap_subvis`);
 - list VIs in a project (`lvai_add_vis_to_project`, never by editing the `.lvproj` by hand).
 
-The server enforces this. While tool calls overlap, or overlapped in the last 60 s, it refuses a
-project open or close with `projectChangeWhileParallel`. That applies to you too, so open a project
-once a wave has finished and the guard has lifted. Close with `projectPath`: that close also
-strips what place_handler deferred.
+The server enforces it: while tool calls overlap (or did in the last 60 s) a project open or
+close is refused (`projectChangeWhileParallel`), yours too - open one once a wave has finished. Close with `projectPath`: that close also strips what place_handler
+deferred.
 
 A test agent in a parallel build passes `leaveProjectOpen: true` to the test generators: they
-then close no project and list nothing, and report the test VIs for you to list.
+close no project, list nothing and report the test VIs for you to list.
 
 Build by dependency: leaf VIs in parallel with no project open, then one agent for the callers.
 Restart LabVIEW between two builds of the same application: a same-named VI of the earlier build,
@@ -102,6 +100,10 @@ still in memory, silently captures a bare-name call.
 
 ## Do not add work nobody asked for
 
-No negative-control test unless asked. Each round trip is a model turn: batch lookups;
-drive an app one scenario per `lvai_running_vi` `steps` call (`latchedAsSwitch`; a
-control's state reads as `Name@Disabled`).
+No negative-control test unless asked. Each round trip is a model turn: batch lookups, and
+drive an app one scenario per `lvai_running_vi` `steps` call (latched buttons are pressed by
+key; a control's state reads as `Name@Disabled`).
+
+A numeric's type or a same-shape primitive changes IN PLACE (`lvai_set_representation`,
+`lvai_replace_primitive`). `saveVersionCheck` names a file saved newer than the project's
+pin: `lvai_save_for_previous` brings it back.

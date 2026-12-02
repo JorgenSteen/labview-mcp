@@ -234,6 +234,29 @@ public sealed class SaveVersionsTests : IDisposable
             """);
 
         Assert.Equal(("21.0"), SaveVersions.PinFor(vi)?.Version);
+        // 2026-11-27: a member read pinFrom "listed", as if the project listed the file itself
+        Assert.Equal("owner", SaveVersions.PinWithSource(vi)?.Via);
+        File.SetLastWriteTimeUtc(vi, DateTime.UtcNow);
+        var check = SaveVersions.Check(new SaveVersions.Before(DateTime.UtcNow.AddSeconds(-1),
+            new Dictionary<string, string?>()), new JsonObject { ["viPath"] = vi }, null)!;
+        Assert.Equal("owner", check["files"]![0]!["pinFrom"]!.GetValue<string>());
+    }
+
+    /// <summary>
+    /// DosingLine, 2026-11-27: lvai_set_vi_icon re-saved a VI that lvai_layout_diagrams had saved as
+    /// 26.0 already (`was` 26.0, `savedAs` 26.0), and the warning still said "saved by this call in a
+    /// NEWER LabVIEW version than they had" - an agent read it as a fresh regression.
+    /// </summary>
+    [Fact]
+    public void The_warning_says_whether_the_call_raised_the_version_or_found_it_raised()
+    {
+        var already = SaveVersions.Warning(files: 4, raised: 0, newest: "26.0");
+        Assert.Contains("were that new before the call already", already);
+        Assert.DoesNotContain("than they had", already);
+
+        Assert.Contains("NEWER LabVIEW version than they had", SaveVersions.Warning(2, 2, "26.0"));
+        Assert.Contains("1 of them this call raised", SaveVersions.Warning(3, 1, "26.0"));
+        Assert.Contains("No saveVersionCheck on an answer means", SaveVersions.Warning(1, 1, "26.0"));
     }
 
     [Fact]
@@ -310,6 +333,45 @@ public sealed class SaveVersionsTests : IDisposable
             <Project Type="Project" LVVersion="26008000"><Property Name="NI.LV.All.SaveVersion" Type="Str">Editor version</Property></Project>
             """);
         Assert.Null(SaveVersions.PinAbove(target));
+    }
+
+    /// <summary>
+    /// The week test of 2026-11-30: Legacy2020\Legacy2020.lvproj pins 20.0, the project one folder
+    /// up 26.0. A VI generated beside the 20.0 project, not listed yet, came out 26.0.
+    /// </summary>
+    [Fact]
+    public void The_nearest_folder_with_a_project_decides_for_a_new_file()
+    {
+        Project("26.0");
+        var legacy = Path.Combine(_dir, "Legacy2020");
+        Directory.CreateDirectory(legacy);
+        File.WriteAllText(Path.Combine(legacy, "Legacy2020.lvproj"), """
+            <?xml version='1.0' encoding='UTF-8'?>
+            <Project Type="Project" LVVersion="26008000"><Property Name="NI.LV.All.SaveVersion" Type="Str">20.0</Property></Project>
+            """);
+        var target = Path.Combine(legacy, "Clamp Value.vi");
+
+        Assert.Equal("20.0", SaveVersions.PinAbove(target)?.Version);
+        Assert.Equal(2020, AixmlComposer.PinnedTarget(target, 2026).Release);
+    }
+
+    [Fact]
+    public void The_project_the_caller_names_decides_for_a_vi_it_does_not_list()
+    {
+        var elsewhere = Path.Combine(_dir, "elsewhere");
+        Directory.CreateDirectory(elsewhere);
+        var pinned = Path.Combine(elsewhere, "P20.lvproj");
+        File.WriteAllText(pinned, """
+            <?xml version='1.0' encoding='UTF-8'?>
+            <Project Type="Project" LVVersion="26008000"><Property Name="NI.LV.All.SaveVersion" Type="Str">20.0</Property></Project>
+            """);
+        var target = Path.Combine(_dir, "vis", "New.vi");
+        Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+        Assert.Equal((null, null), AixmlComposer.PinnedTarget(target, 2026));
+
+        using (ComposerSearch.Use([], pinned))
+            Assert.Equal(2020, AixmlComposer.PinnedTarget(target, 2026).Release);
+        Assert.Null(AixmlComposer.TargetProject.Value);   // restored after the call
     }
 
     [Fact]

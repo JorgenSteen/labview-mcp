@@ -159,14 +159,4 @@ public sealed class PylabviewProjectOwnersTests
         }
         finally { Directory.Delete(root, true); }
     }
-
-    [Fact]
-    public void SearchFolders_must_be_existing_absolute_folders()
-    {
-        Assert.Null(AixmlComposer.UseSearchFolders(null));
-        Assert.Null(AixmlComposer.UseSearchFolders(" \n "));
-        Assert.Contains("badArguments", AixmlComposer.UseSearchFolders(@"relative\folder"));
-        Assert.Contains("badArguments", AixmlComposer.UseSearchFolders(@"C:\no\such\folder\7f3a"));
-        Assert.Null(AixmlComposer.UseSearchFolders(Path.GetTempPath()));
-    }
 }
