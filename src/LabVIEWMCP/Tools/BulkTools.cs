@@ -190,13 +190,17 @@ internal sealed class BulkTools(LvaiConnection connection)
         answer = choice.Name == AixmlBackend.PyLabview ? WithUnmeasuredExecutability(answer)
                                                        : WithExecTrailerIgnored(answer, aiXmlFilePath);
         answer = WithFrontPanelStateIgnored(answer, stateIgnored);
+        var sinceCore = Stopwatch.StartNew();
         if (xnodes.Count > 0)
-            answer = await WithXNodesPlacedAsync(answer, viPath, xnodes, timeoutSeconds, ct);
+            answer = StampAfterCore(await WithXNodesPlacedAsync(answer, viPath, xnodes, timeoutSeconds, ct),
+                                    "xnodes", sinceCore);
         try
         {
-            return await WithIconAsync(answer, viPath, icon, measureDiagram && !openVI && KeptForOlderLabView(viPath) is null,
-                                       choice.Name,
-                                       timeoutSeconds, ct, keptIcon);
+            return StampAfterCore(
+                await WithIconAsync(answer, viPath, icon, measureDiagram && !openVI && KeptForOlderLabView(viPath) is null,
+                                    choice.Name,
+                                    timeoutSeconds, ct, keptIcon),
+                "icon", sinceCore);
         }
         finally
         {
@@ -1350,6 +1354,26 @@ internal sealed class BulkTools(LvaiConnection connection)
     {
         if (step is JsonObject o && !o.ContainsKey("atMs")) o["atMs"] = total.ElapsedMilliseconds;
         steps.Add(step);
+    }
+
+    /// <summary>
+    /// Stamps a step appended AFTER the core sequence (`xnodes`, `icon`) - whose stopwatch is gone by
+    /// then - with `atMs`: the last stamped step's clock plus <paramref name="sinceCore"/>, the time
+    /// since the core returned. Its cost joins `stepMs` when the answer carries one. The live check
+    /// of 2026-12-02 found `icon` the one step of lvai_generate_vi with no timing.
+    /// </summary>
+    internal static string StampAfterCore(string answer, string stepName, Stopwatch sinceCore)
+    {
+        if (Parsed(answer) is not JsonObject o || o["steps"] is not JsonArray steps) return answer;
+        var stamped = steps.OfType<JsonObject>().Select(s => Milliseconds(s["atMs"])).OfType<long>().ToList();
+        var step = steps.OfType<JsonObject>().LastOrDefault(s => StepName(s) == stepName);
+        if (stamped.Count == 0 || step is null || step.ContainsKey("atMs")) return answer;
+        var last = stamped.Max();
+        var at = last + sinceCore.ElapsedMilliseconds;
+        step["atMs"] = at;
+        if (o["stepMs"] is JsonObject stepMs)
+            stepMs[stepName] = (Milliseconds(stepMs[stepName]) ?? 0) + (at - last);
+        return o.ToJsonString(Indented);
     }
 
     /// <summary>A millisecond count as a node holds it: a long when built here, an int or a parsed

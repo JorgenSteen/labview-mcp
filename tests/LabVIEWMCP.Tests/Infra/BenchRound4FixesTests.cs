@@ -86,6 +86,36 @@ public sealed class BenchRound4FixesTests
         Assert.Null(cost["unstamped"]);
     }
 
+    /// <summary>
+    /// The icon step is appended after the core sequence returned; the live check of 2026-12-02 found
+    /// it the one generate step with no `atMs`. It is stamped from the last step's clock now.
+    /// </summary>
+    [Fact]
+    public void A_step_appended_after_the_core_is_stamped_and_costed()
+    {
+        var answer = new JsonObject
+        {
+            ["ok"] = true,
+            ["steps"] = new JsonArray
+            {
+                new JsonObject { ["step"] = "convert", ["atMs"] = 1500 },
+                new JsonObject { ["step"] = "cleanUpDiagram", ["atMs"] = 9500 },
+                new JsonObject { ["step"] = "icon", ["ok"] = true },
+            },
+            ["stepMs"] = new JsonObject { ["convert"] = 1500, ["cleanUpDiagram"] = 8000 },
+        }.ToJsonString();
+        var sinceCore = System.Diagnostics.Stopwatch.StartNew();
+
+        var o = JsonNode.Parse(BulkTools.StampAfterCore(answer, "icon", sinceCore))!.AsObject();
+
+        var at = o["steps"]![2]!["atMs"]!.GetValue<long>();
+        Assert.InRange(at, 9500, 9500 + sinceCore.ElapsedMilliseconds);
+        Assert.Equal(at - 9500, o["stepMs"]!["icon"]!.GetValue<long>());
+        // nothing stamped before: nothing to anchor on, the answer is left as it was
+        var bare = new JsonObject { ["steps"] = new JsonArray { new JsonObject { ["step"] = "icon" } } }.ToJsonString();
+        Assert.Equal(bare, BulkTools.StampAfterCore(bare, "icon", sinceCore));
+    }
+
     [Fact]
     public void Steps_without_a_stamp_give_no_cost_object()
     {

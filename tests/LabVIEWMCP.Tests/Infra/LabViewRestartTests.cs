@@ -253,6 +253,24 @@ public class LabViewRestartTests
         Assert.Contains("active", w.Log);
         Assert.Contains("memory", w.Log);
         Assert.Contains("ActiveX", a["guards"]!["service"]!["neededFor"]!.GetValue<string>());
+        // not asked at all: the probe is a port discovery and an RPC to LabVIEW's listeners
+        Assert.DoesNotContain("probe", w.Log);
+        Assert.False(a["guards"]!["service"]!["probed"]!.GetValue<bool>());
+    }
+
+    /// <summary>
+    /// The live check of 2026-12-02 found the pylabview close answering `service: {answers: true,
+    /// port: ...}` - it had asked NI's service although nothing on that route needs it.
+    /// </summary>
+    [Fact]
+    public async Task The_pylabview_route_does_not_ask_the_service_even_when_it_would_answer()
+    {
+        var w = new World { ServerStarted = true, OverActiveX = true, Service = new(true, 62635, null) };
+        var a = await w.Run("close");
+
+        Assert.Null(a["stoppedBy"]?.GetValue<string>());
+        Assert.DoesNotContain("probe", w.Log);
+        Assert.Null(a["guards"]!["service"]!["port"]);
     }
 
     [Fact]
