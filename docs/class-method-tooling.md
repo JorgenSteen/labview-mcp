@@ -1673,7 +1673,14 @@ constants carry is REFUSED, the user's decision of 2026-10-11 (option A)**: matc
 two constants with one label cannot say which one is meant, and guessing would put a class into the
 wrong wire with no error. `ok` is false (`errorKind: constantLabelAmbiguous`, or
 `constantLabelNotOnDiagram` for a label nothing carries) while every label that matched once is
-still replaced and the VI saved. The swap's cached helper VI is rebuilt when its AIXML is newer
+still replaced and the VI saved. **Since 2026-11-26 an entry may say `"all":true`** (the user's
+decision, reversing the lean call of 2026-11-24): every constant with that label is replaced,
+`constantsSwapped` counts them all and the label is not ambiguous. Symptom: a CLD bench Car Wash
+main VI shipped 12 state-enum constants unbound to their typedef because they shared one label.
+Measured live the same day (LabVIEW 2026): control build `constantLabelAmbiguous`, 0 of 12
+linked; this build 12 of 12 `typeDef` with a link to the `.ctl`, values unchanged, exec state 1.
+What it gives up: a label meant for only some of its constants binds all of them.
+The swap's cached helper VI is rebuilt when its AIXML is newer
 (`HelperCache`), because this site used to key on existence alone and would otherwise keep running
 a helper with neither new output.
 
@@ -1900,7 +1907,14 @@ constants carry is REFUSED, the user's decision of 2026-10-11 (option A)**: matc
 two constants with one label cannot say which one is meant, and guessing would put a class into the
 wrong wire with no error. `ok` is false (`errorKind: constantLabelAmbiguous`, or
 `constantLabelNotOnDiagram` for a label nothing carries) while every label that matched once is
-still replaced and the VI saved. The swap's cached helper VI is rebuilt when its AIXML is newer
+still replaced and the VI saved. **Since 2026-11-26 an entry may say `"all":true`** (the user's
+decision, reversing the lean call of 2026-11-24): every constant with that label is replaced,
+`constantsSwapped` counts them all and the label is not ambiguous. Symptom: a CLD bench Car Wash
+main VI shipped 12 state-enum constants unbound to their typedef because they shared one label.
+Measured live the same day (LabVIEW 2026): control build `constantLabelAmbiguous`, 0 of 12
+linked; this build 12 of 12 `typeDef` with a link to the `.ctl`, values unchanged, exec state 1.
+What it gives up: a label meant for only some of its constants binds all of them.
+The swap's cached helper VI is rebuilt when its AIXML is newer
 (`HelperCache`), because this site used to key on existence alone and would otherwise keep running
 a helper with neither new output.
 

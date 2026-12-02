@@ -140,6 +140,28 @@ public sealed class ParallelCallsTests
         Assert.NotNull(calls.ProjectChangeRefusal("lvai_close_active_project"));
     }
 
+    /// <summary>
+    /// CLD bench build, 2026-11-26: one builder sent four lvai_vi_terminals in one message and ended;
+    /// the orchestrator's project close 42 s later was refused, with no second agent anywhere. The
+    /// lookups read files (the installation's, or the VI's through our reader) and are not counted.
+    /// </summary>
+    [Fact]
+    public void One_agents_batch_of_lookups_does_not_block_the_close()
+    {
+        var clock = new Clock();
+        var calls = new ParallelCalls(() => clock.Now);
+
+        clock.At(18, 10);
+        var lookups = new[] { "lvai_vi_terminals", "lvai_vi_terminals", "lvai_palette_index", "lvai_example_index" }
+            .Select(calls.Enter).ToList();
+        clock.At(18, 14);
+        lookups.ForEach(l => l.Dispose());
+
+        clock.At(18, 52);
+        using var close = calls.Enter("lvai_close_active_project");
+        Assert.Null(calls.ProjectChangeRefusal("lvai_close_active_project"));
+    }
+
     /// <summary>A status call beside real work is still not the evidence; the work overlapping is.</summary>
     [Fact]
     public void A_status_call_neither_counts_nor_hides_real_overlap()

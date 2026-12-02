@@ -1189,7 +1189,10 @@ now, with two numbers and a fixed procedure:
 1. **Before generating**, `lvai_check_aixml` answers `diagramChain`: the longest dependency chain in
    STAGES (a Node or a Call is one stage, a structure is one plus the longest chain inside it) and
    the elements along it. **The budget is 10 stages** - one stage renders about 145-185 px, so 10
-   leaves room for long constants and labels. Over budget: restructure BEFORE you generate.
+   leaves room for long constants and labels. Over budget: restructure BEFORE you generate - with
+   `Edit` on the stretch `longestChain` names (move it into a structure's frame, or replace it by a
+   `Call`), never by writing the whole document again: a 66 kB scaffold rewritten for one 13-stage
+   chain cost a CLD bench build 3.7 min of output on its critical path (2026-11-26).
 2. **After generating**, `lvai_generate_vi` and `lvai_generate_vi_with_events` answer `diagramSize`
    - the RENDERED top-level diagram in px - which is the verdict. **`withinBudget: false` means the
    VI is not done**: fold a stretch of `longestChain` into a new subVI, regenerate, and read

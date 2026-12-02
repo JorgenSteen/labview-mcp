@@ -335,7 +335,32 @@ public sealed class BatchCallTests
         Assert.Contains("Read.vi", call);
         Assert.Contains("Accounts", call);
         Assert.Equal(1, slice["waves"]![0]!["wave"]!.GetValue<int>());
-        Assert.Empty(slice["types"]!.AsObject());
+    }
+
+    /// <summary>
+    /// CLD bench build, 2026-11-26: the state-machine builder had its callees' Call skeletons
+    /// (names only) and grepped build-contract.json three times for their types. The slice now
+    /// carries each callee's pane - type, conIdx, connection, no descriptions - and the named types
+    /// the callees use; until then `types` was empty for a builder whose own pane used none.
+    /// </summary>
+    [Fact]
+    public void TheSliceCarriesEachCalleesPaneAndTheNamedTypesItUses()
+    {
+        var slice = Slice("main")["slice"]!;
+
+        var pane = slice["calleePanes"]!["Read.vi"]!;
+        var accounts = pane["outputs"]!.AsArray().Single(t => t!["name"]!.GetValue<string>() == "Accounts")!;
+        Assert.Equal("array{@Account}", accounts["type"]!.GetValue<string>());
+        Assert.Equal(4, accounts["conIdx"]!.GetValue<int>());
+        Assert.Equal("recommended", accounts["connection"]!.GetValue<string>());
+        var errorIn = pane["inputs"]!.AsArray().Single(t => t!["name"]!.GetValue<string>() == "error in")!;
+        Assert.Equal("required", errorIn["connection"]!.GetValue<string>());
+        Assert.Null(pane["inputs"]![0]!["description"]);   // the callee builder's business
+        Assert.Equal(["Account"], slice["types"]!.AsObject().Select(t => t.Key));
+
+        // the leaf calls nothing: no panes, and still only its own type
+        var leaf = Slice("leaf")["slice"]!;
+        Assert.Empty(leaf["calleePanes"]!.AsObject());
     }
 
     [Fact]

@@ -341,7 +341,9 @@ authored as a `path` constant and converted with `{LV.Constant}` `Replace` AFTER
 - A socket appearing on N nodes costs N calls. `socketsLeft` counts swap ENTRIES still present;
   `diagramSubVis` lists nodes with repetition.
 - A node already swapped carries its QUALIFIED name.
-- A constant label that occurs more than once is refused - name seeds `_name`-uniquely.
+- A constant label that occurs more than once is refused - name seeds `_name`-uniquely - unless
+  the entry says `"all":true`, which binds EVERY constant with that label (the user's decision of
+  2026-11-26; measured: 12 state-enum constants under one label bound to their `.ctl`, values kept).
 - `wiringLost` is REPORTING ONLY.
 - It ends with `BD.Remove Bad Wires`, and `inputsLeftUnwired` names any connection that was lost.
 - `pylv_apply` retarget is not a generation route (it leaves `Missing subVI`).

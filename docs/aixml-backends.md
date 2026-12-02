@@ -1829,7 +1829,18 @@ the reader's code hash, so EVERY reader update made every example cold again for
     threshold would depend on the installation's add-ons. On grpc only NI's entries count, because
     grpc never serves a reader entry.
   - Measured 2026-11-07 after a client restart (commit 7d700680): `warm`, 939 of 939 cached, all
-    `fromReader`, **`checkedMs` 231** - cheap enough to compute on every call.
+    `fromReader`, **`checkedMs` 231**. This text went on "cheap enough to compute on every call";
+    that holds only while the sidecar files are warm.
+  - **The count is not waited for longer than 2 s** (`ReaderPrewarm.CoverageMemo`, 2026-11-26).
+    Symptom: in a CLD bench build `pylv_status` took 17 s for each of three builders asking at the
+    same moment - every agent's first call. Measured on a warm cache of 1082 targets: `checkedMs`
+    319 seconds after another count, **16 728** for the first count after about ten idle minutes;
+    from a separate process the first read of 1100 sidecars took 9.4 s, the repeat 0.16 s. So the
+    files are read cold; why they go cold was not found (on-access virus scan and file cache both
+    fit). Now the count runs on its own thread: inside 2 s it is handed out as before; past that
+    the answer is the PREVIOUS count with `ageSeconds` and a `note` (`unknown` when there is none
+    yet), and the count finishes for the next call. Callers arriving together share one count.
+    What it gives up: in the cold case the numbers are one call behind.
 
 Measured on this station, first start: 95 stale entries removed, of 939 example VIs 570 already
 had NI's entry, **369 read in 111 s (20 s of it the delay), 0 failed**. Second start: 0 read, 939

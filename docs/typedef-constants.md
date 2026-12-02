@@ -174,6 +174,7 @@ typedef, one level down. Two follow-ups, by where the cluster comes from:
 |---|---|
 | a front-panel control | `lvai_bind_pane_typedef` - the constant-label route of §5 cannot reach a control |
 | a cluster constant | `lvai_swap_subvis` with `constantsJson` `[{"label":"<constant label>","class":"<path to the typedef .ctl>"}]` |
+| several constants under ONE label (a state machine's enum constants) | the same, with `"all":true` in the entry - every constant with that label is bound (measured 2026-11-26: 12 state-enum constants, values kept); without it the label is refused as ambiguous |
 
 The second row is `{LV.Constant}` `Replace` pointed at a `.ctl` rather than a `.lvclass`, which turns
 a bare cluster constant into an instance of that typedef. **It was observed in a field run and is

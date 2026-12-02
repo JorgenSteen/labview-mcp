@@ -114,19 +114,32 @@ public sealed class SwapTraversalTests
     }
 
     /// <summary>
-    /// A label is replaced only when EXACTLY ONE constant carries it - the replace sits in the
-    /// True frame of a Case selected by `count = 1`, and the per-label count leaves the helper.
+    /// A label is replaced when EXACTLY ONE constant carries it, or - `constant all` = 1 for it,
+    /// since 2026-11-26 - when at least one does: the replace runs once per match in a For Loop
+    /// in the True frame of a Case selected by `count = 1 OR (all AND count >= 1)`, and the
+    /// per-label count leaves the helper.
     /// </summary>
     [Fact]
-    public void OnlyALabelWithExactlyOneMatchIsReplaced()
+    public void OnlyALabelWithExactlyOneMatchIsReplacedUnlessAllIsAsked()
     {
         var root = System.Xml.Linq.XElement.Parse(Helper());
         var replace = root.Descendants("Node").Single(n =>
             (string?)n.Attribute("target") == "Replace" && (string?)n.Attribute("type") == "{LV.Constant}");
 
-        var frame = replace.Parent!;
+        var loop = replace.Parent!;
+        Assert.Equal("For Loop", (string?)loop.Attribute("_name"));
+        Assert.Contains(loop.Elements("Tunnel"), t => (string?)t.Attribute("mode") == "index");
+        var frame = loop.Parent!;
         Assert.Equal("CaseFrame", frame.Name.LocalName);
         Assert.Equal("True", (string?)frame.Attribute("selector"));
+
+        // the selector is `one OR many`, many = `all AND count >= 1`
+        var caseStructure = frame.Parent!;
+        var select = (string?)caseStructure.Attribute("selectin");
+        var or = root.Descendants("Node").Single(n => ((string?)n.Attribute("outputs") ?? "").EndsWith(":" + select));
+        Assert.Equal("Or", (string?)or.Attribute("_name"));
+        Assert.Contains(root.Descendants("Node"), n => (string?)n.Attribute("_name") == "And");
+        Assert.Contains(root.Elements("Control"), c => (string?)c.Attribute("_name") == "constant all");
         Assert.Contains(root.Descendants("Constant"), c =>
             (string?)c.Attribute("_name") == "exactly one" && (string?)c.Attribute("value") == "1");
         Assert.Contains(root.Elements("Indicator"), i => (string?)i.Attribute("_name") == "constant matches");

@@ -336,6 +336,25 @@ public sealed class ComValuesTests
         Assert.Equal(new[,] { { "a,b", "c" } }, Convert(@"[[a\2Cb,c]]", "array.2{string}"));
     }
 
+    /// <summary>
+    /// CLD bench build, 2026-11-26: the reader types an array whose ELEMENT carries a label as
+    /// `array{cluster{...}.Zone Selector}`, and every element of `[[North,2],...]` was refused -
+    /// "a control of type cluster{...}.Zone Selector cannot be set over COM" - because the label
+    /// reached the element conversion. A labelled scalar element (`array{double.Numeric}`) took the
+    /// same path. The label is dropped first, as ArrayShape already did for 2D arrays.
+    /// </summary>
+    [Fact]
+    public void An_array_whose_element_carries_a_label_is_converted_as_the_unlabelled_one()
+    {
+        const string zones = "array{cluster{string.Zone Selector,double.Timing}.Zone Selector}";
+        var rows = Assert.IsType<object?[]>(Convert("[[North,2],[West,0]]", zones));
+        Assert.Equal(new object?[] { "North", 2.0 }, Assert.IsType<object?[]>(rows[0]));
+        Assert.Equal(new object?[] { "West", 0.0 }, Assert.IsType<object?[]>(rows[1]));
+
+        Assert.Equal(new[] { 1.5, 2.0 }, Convert("[1.5,2]", "array{double.Numeric}"));
+        Assert.Equal(new[] { "a", "b" }, Convert("[a,b]", "array{string.String}"));
+    }
+
     /// <summary>LabVIEW's XML for a 2D array: a Dimsize per dimension, then the elements row-major.</summary>
     [Fact]
     public void A_2D_array_reads_from_LabVIEWs_XML_and_writes_back_to_it()

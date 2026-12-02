@@ -121,8 +121,87 @@ internal static class ReaderPrewarm
     /// <param name="FromReader">Of those, entries of the CURRENT reader code (pylabview only).</param>
     /// <param name="Missing">Targets a run would still read.</param>
     /// <param name="Unreadable">Targets the current reader failed on; not retried, not missing.</param>
+    /// <param name="AgeSeconds">0 for a count taken for this answer; otherwise how old the count is
+    /// (<see cref="CoverageMemo"/> hands out the last one while a slow count still runs).</param>
     internal sealed record Coverage(string State, int Targets, int Cached, int FromNi, int FromReader,
-                                    int Missing, int Unreadable, int Percent, long CheckedMs, string? Note);
+                                    int Missing, int Unreadable, int Percent, long CheckedMs, string? Note,
+                                    int AgeSeconds = 0);
+
+    /// <summary>
+    /// A coverage count that never holds its caller for longer than a budget: the count runs on
+    /// its own thread, the caller waits for it only that long, and past it is handed the last
+    /// finished count with its age (or <c>unknown</c> when there is none yet) while the count goes on.
+    ///
+    /// WHY. The count opens one sidecar file per target, and those files are read COLD after about
+    /// ten idle minutes. Measured 2026-11-26 on a warm cache of 1082 targets: 0.3 s for a count
+    /// seconds after another, 16.7 s for the first one after LabVIEW had been started, and again
+    /// 17 s for each of three builders asking at the same moment ten minutes into a build. From a
+    /// separate process the first read of 1100 sidecars took 9.4 s and the next 0.16 s, so it is
+    /// the files, not this server. Why they go cold was not found (the on-access virus scan and
+    /// the file cache both fit). pylv_status is every agent's first call, so each paid the 17 s.
+    ///
+    /// WHAT THIS GIVES UP: in the cold case the answer is the previous count, up to
+    /// <see cref="Coverage.AgeSeconds"/> old, or <c>unknown</c> on a first call - no longer a
+    /// current count after a long wait. A warm count (the usual case) arrives inside the budget
+    /// and is current, as before.
+    /// </summary>
+    internal sealed class CoverageMemo(Func<Coverage> measure, Func<DateTime> clock, TimeSpan budget)
+    {
+        private readonly object _gate = new();
+        private Coverage? _last;
+        private DateTime _lastAt;
+        private Task? _running;
+
+        /// <summary>The count in flight, if any - a test waits for it.</summary>
+        internal Task? Running { get { lock (_gate) return _running; } }
+
+        internal Coverage Get()
+        {
+            Task running;
+            lock (_gate)
+            {
+                // one count at a time: callers arriving together share it
+                running = _running ??= Task.Run(() =>
+                {
+                    try
+                    {
+                        var counted = measure();
+                        lock (_gate) { _last = counted; _lastAt = clock(); }
+                    }
+                    finally
+                    {
+                        lock (_gate) _running = null;
+                    }
+                });
+            }
+
+            string? failure = null;
+            try { running.Wait(budget); }
+            catch (AggregateException e) { failure = e.InnerException?.Message ?? e.Message; }
+
+            lock (_gate)
+            {
+                if (running.IsCompletedSuccessfully && _last is { } current) return current;
+                var why = failure is null
+                    ? $"The count did not finish within {budget.TotalSeconds:0.#} s (the cache's files are " +
+                      "read cold after idle minutes) and goes on in the background"
+                    : "The count failed: " + failure;
+                if (_last is { } old)
+                    return old with
+                    {
+                        AgeSeconds = Math.Max(1, (int)(clock() - _lastAt).TotalSeconds),
+                        Note = why + "; this is the previous count, ageSeconds old.",
+                    };
+                return new Coverage("unknown", 0, 0, 0, 0, 0, 0, 0, 0, why + "; ask again.");
+            }
+        }
+    }
+
+    /// <summary>What pylv_status waits for a count at most; a warm one takes 0.2 to 0.6 s.</summary>
+    internal static readonly TimeSpan CoverageBudget = TimeSpan.FromSeconds(2);
+
+    private static readonly CoverageMemo Installed =
+        new(MeasureInstalledNow, () => DateTime.UtcNow, CoverageBudget);
 
     /// <summary>
     /// Counts <paramref name="targets"/> as <see cref="RunCoreAsync"/> would judge them, with no
@@ -160,9 +239,12 @@ internal static class ReaderPrewarm
 
     /// <summary>
     /// <see cref="Measure"/> over the installed examples for pylv_status. Never scans and never
-    /// waits: with the example index not built yet the answer is <c>unknown</c>.
+    /// waits: with the example index not built yet the answer is <c>unknown</c>, and a count
+    /// slowed by cold files is not waited for either (<see cref="CoverageMemo"/>).
     /// </summary>
-    internal static Coverage MeasureInstalled()
+    internal static Coverage MeasureInstalled() => Installed.Get();
+
+    private static Coverage MeasureInstalledNow()
     {
         if (ExampleIndex.TryGetBuilt() is not { } index)
             return new Coverage("unknown", 0, 0, 0, 0, 0, 0, 0, 0,

@@ -180,6 +180,32 @@ public sealed class SwapAnswerTests
         Assert.Equal(2, json[0]!["matches"]!.GetValue<int>());
     }
 
+    /// <summary>
+    /// `"all":true` (the user's decision of 2026-11-26): a Car Wash bench build left 14 state
+    /// constants under one label unbound. Such a label is not ambiguous, and every match counts as
+    /// swapped; a label without it still is refused. An errored helper still landed nothing.
+    /// </summary>
+    [Fact]
+    public void ALabelAskedForWithAllReplacesEveryMatchAndIsNotAmbiguous()
+    {
+        var constants = SwapTools.ConstantSwap.ParseAll(
+            """[{"label":"State","class":"C:\\c\\State.ctl","all":true},{"label":"seed","class":"C:\\c\\Seed.lvclass"}]""");
+        Assert.True(constants[0].All);
+        Assert.False(constants[1].All);
+
+        var outcome = SwapTools.ConstantOutcome.From(constants, [14, 2], swapped: true);
+        Assert.Equal(14, outcome.Swapped);
+        Assert.Equal(("seed", 2), Assert.Single(outcome.Ambiguous));
+
+        Assert.Equal(0, SwapTools.ConstantOutcome.From(constants, [14, 1], swapped: false).Swapped);
+        Assert.Empty(SwapTools.ConstantOutcome.From(constants, [0, 1], swapped: true).Ambiguous);
+        Assert.Equal(["State"], SwapTools.ConstantOutcome.From(constants, [0, 1], swapped: true).Missing);
+
+        var bad = Assert.Throws<ArgumentException>(() => SwapTools.ConstantSwap.ParseAll(
+            """[{"label":"State","class":"C:\\c\\State.ctl","all":"yes"}]"""));
+        Assert.Contains("\"all\" must be true or false", bad.Message);
+    }
+
     [Fact]
     public void ALabelNoConstantCarriesIsNamedAsNotOnTheDiagram()
     {

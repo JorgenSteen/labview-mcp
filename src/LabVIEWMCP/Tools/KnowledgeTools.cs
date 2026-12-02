@@ -421,13 +421,60 @@ internal sealed class KnowledgeTools
             }
         }
 
+        var elsewhere = OnOtherClasses(methods, properties, query, cls, wantMethods, wantProperties);
+
         if (total == 0)
             return $"Nothing matched query=\"{query}\" cls=\"{cls}\"." + Environment.NewLine +
                    "Method names carry a category prefix in two interchangeable spellings " +
                    "('Print VI To HTML' and 'Print.VI To Printer' both occur and both import), " +
                    "so try a shorter fragment." + Environment.NewLine + Environment.NewLine +
+                   (elsewhere.Length > 0 ? elsewhere + Environment.NewLine + Environment.NewLine : "") +
                    ClassOverview();
 
+        return (sb.ToString().TrimEnd() +
+                (elsewhere.Length > 0 ? Environment.NewLine + Environment.NewLine + elsewhere : "")).TrimEnd();
+    }
+
+    /// <summary>Rows per term shown by <see cref="OnOtherClasses"/>.</summary>
+    private const int ElsewhereRows = 4;
+
+    /// <summary>
+    /// For every query term with NO row on the class asked for, the rows it has on other classes.
+    ///
+    /// WHY: in a CLD bench build of 2026-11-26 a builder asked query="FP.,Control Value,Controls[]"
+    /// cls="LV.VI" and read "(no match)" under PROPERTIES - Controls[] is a property of {LV.Panel},
+    /// reached through {LV.VI} Front Panel - and then grepped the plugin's helper XML for 20 s. A
+    /// term that exists on another class is the likeliest case of "wrong class", and saying where
+    /// it is costs a few lines. Empty when no class was given or every term matched.
+    /// </summary>
+    internal static string OnOtherClasses(string methods, string properties, string? query, string? cls,
+                                          bool wantMethods = true, bool wantProperties = true)
+    {
+        if (string.IsNullOrWhiteSpace(query) || string.IsNullOrWhiteSpace(cls)) return "";
+        var sb = new StringBuilder();
+        foreach (var term in ParseTerms(query).Take(MaxTerms))
+        {
+            var onClass = (wantMethods ? Match(methods, term, cls, 1).Total : 0)
+                          + (wantProperties ? Match(properties, term, cls, 1).Total : 0);
+            if (onClass > 0) continue;
+
+            var rows = new List<string>();
+            var count = 0;
+            foreach (var (tsv, want) in new[] { (properties, wantProperties), (methods, wantMethods) })
+            {
+                if (!want) continue;
+                var (found, n) = Match(tsv, term, null, ElsewhereRows);
+                count += n;
+                rows.AddRange(found.Take(ElsewhereRows - rows.Count));
+            }
+            if (count == 0) continue;
+            if (sb.Length == 0)
+                sb.AppendLine($"NOT ON {cls} - FOUND ON OTHER CLASSES (reach that class through a property " +
+                              "of this one that returns its reference, e.g. {LV.VI} Front Panel -> " +
+                              "{LV.Panel} Controls[]):");
+            sb.AppendLine($"  '{term}': {count} row(s), first {rows.Count}:");
+            foreach (var row in rows) sb.AppendLine("    " + row.TrimStart());
+        }
         return sb.ToString().TrimEnd();
     }
 

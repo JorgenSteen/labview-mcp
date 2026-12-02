@@ -107,6 +107,13 @@ the names that exist. Measured over 94 agent runs: the contract file was read wh
 25 k characters on average, and every builder carried the other builders' VIs for the rest of its
 run. A builder asks for its slice and does not read the file.
 
+Since 2026-11-26 the slice also carries `calleePanes`: per callee its pane terminals with `type`,
+`conIdx` and `connection` (no descriptions), and `types` includes the named types the callees use.
+Until then the slice said "only the named types they use" of the builder's OWN VIs and gave a
+callee as a Call skeleton of names: in a CLD bench build the state-machine builder grepped
+`build-contract.json` three times for its callees' types. What it gives up: a builder with many
+callees gets a longer slice.
+
 ## 4. What `mode=verify` checks (after a wave)
 
 Each named VI that exists is exported (on the chosen backend, through the export cache) and its
@@ -291,3 +298,11 @@ status reads, the knowledge tools, `lvai_check_aixml`, `lvai_check_build_contrac
 `lvai_audit_files` beside `lvai_exec_state` with no agent left running, and its own project close
 was refused for the full 60 s window. Replayed in
 `ParallelCallsTests.The_offline_audit_beside_an_exec_state_does_not_block_the_close`.
+
+Since 2026-11-26 the lookups too: `lvai_vi_terminals`, `lvai_palette_index`, `lvai_example_index`.
+In a CLD bench build ONE builder sent four `lvai_vi_terminals` in one message and ended; the
+orchestrator's project close 42 s later was refused, with no second agent anywhere (one agent's
+batch looks like several agents - the server cannot tell them apart). The two indexes read the
+installation's files and `lvai_vi_terminals` reads the VI's file with our reader. What it gives
+up: on the grpc backend an uncached `lvai_vi_terminals` is an export THROUGH LabVIEW, and it no
+longer shows a second agent. `ParallelCallsTests.One_agents_batch_of_lookups_does_not_block_the_close`.
